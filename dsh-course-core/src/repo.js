@@ -512,6 +512,83 @@ export async function pushRepoToGitHub(o) {
     throw lastErr || new Error('请求失败')
   }
 
+  /**
+   * ── 先问一句「这个仓存在吗」─────────────────────────────────────────────
+   *
+   * 为什么必须单独问：不存在时后面的 `GET /git/ref/heads/<branch>` 也回 404，
+   * 而**那条 404 在这里的含义是「空仓，首推」**（见下面读取远端现状那段）。
+   * 于是流程会照着"首推"往下走：老老实实算完 360 个文件的差异，再上传第一个 blob
+   * 才收到 404 —— 界面上看到的是「正在比对远端 0/360」停很久，然后一句
+   * 「上传 xxx 失败：404 Not Found」，看起来像"上传坏了"，其实是**仓名写错了**。
+   * 老师那句话（"我在教师端建公开仓，卡了五分钟，不确定是功能问题还是别的"）
+   * 就是这条路径的产物。
+   *
+   * 三个状态必须分开说清楚，因为老师的下一步动作完全不同：
+   *   404 仓不存在 → 去建仓 / 改仓名；401 token 不对 → 换 token；
+   *   403 没权限   → 换个账号或让 owner 加你为协作者。
+   */
+  // 预检用**更短**的超时、且只试一次：这一步只是"问一句仓在不在"，
+  // 网络抖一下就等 90 秒×3（≈4.5 分钟）是最糟糕的观感（老师实测就是这么卡住的）。
+  const probeMs = Number(opt.probeTimeoutMs) > 0 ? Number(opt.probeTimeoutMs) : Math.min(timeoutMs, 25000)
+  async function apiOnce(method, p) {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), probeMs)
+    try {
+      const res = await fetchImpl(apiBase + p, {
+        method,
+        headers: {
+          Authorization: 'Bearer ' + token,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'dsh-course-teacher',
+        },
+        signal: ac.signal,
+      })
+      const text = await res.text()
+      clearTimeout(timer)
+      let json = null
+      try { json = text ? JSON.parse(text) : null } catch (e) { json = null }
+      if (res.ok) return json || {}
+      return { __error: true, status: res.status, message: mask((json && json.message) || String(text || '').slice(0, 200)) }
+    } catch (e) {
+      clearTimeout(timer)
+      const msg = String((e && e.message) || e || '')
+      return { __error: true, status: 0, message: mask(/abort/i.test(msg) ? ('预检超时（' + probeMs + 'ms 内没有回应）') : msg) }
+    }
+  }
+  const repoRes = await apiOnce('GET', '/repos/' + owner + '/' + repo)
+  if (repoRes && repoRes.__error) {
+    if (repoRes.status === 404) {
+      return {
+        ok: false, notFoundRepo: true, target: owner + '/' + repo,
+        error: 'GitHub 上还没有这个仓：' + owner + '/' + repo + '。'
+          + '先在 GitHub 上建一个空仓（**不要**勾选 Add README），或者把仓名改成已经存在的那个 —— '
+          + '「② 建仓」卡里填的 owner / 仓库名就是推送目标，两边必须对得上。',
+      }
+    }
+    if (repoRes.status === 401) {
+      return {
+        ok: false, badToken: true,
+        error: 'GitHub 说这个 token 不对或已过期（401）。换一个 classic PAT（勾 repo 权限）再试。',
+      }
+    }
+    if (repoRes.status === 403) {
+      return {
+        ok: false,
+        error: 'token 有效，但没这个仓的推送权限（403）：' + owner + '/' + repo
+          + '。要么换成 owner 本人的 token，要么让 owner 把你加成协作者（write）。',
+      }
+    }
+    if (!repoRes.status) {
+      return {
+        ok: false, network: true,
+        error: '连不上 GitHub（' + repoRes.message + '）。这不是仓名或 token 的问题 —— '
+          + '先确认这台机器能打开 github.com，再点一次。已用时不长，不用一直等。',
+      }
+    }
+    return { ok: false, error: '读不到这个仓（' + repoRes.status + '）：' + repoRes.message }
+  }
+
   const files = collectRepoFiles(dirAbs)
   if (!files.length) return { ok: false, error: '这个目录里没有可推送的文件（' + dirAbs + '）' }
   const totalBytes = files.reduce((s, f) => s + f.bytes, 0)

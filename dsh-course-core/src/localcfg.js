@@ -46,6 +46,8 @@ const ALIASES = {
   tag: ['tag', '仓库tag', '版本'],
   public_repo: ['public_repo', 'publicrepo', '公开仓'],
   private_repo: ['private_repo', 'privaterepo', '私有仓'],
+  // 推送最多等多久（分钟）：到点判「超时」，不让界面无限转圈（见教师端 sweepPushJobs）
+  push_timeout_min: ['push_timeout_min', 'pushtimeout', 'push_timeout', '推送超时', '推送超时分钟'],
 }
 
 /** 认得的规范键（其余键只记 warning，不报错 —— 手写文件里多写一行不该炸）。 */
@@ -145,6 +147,9 @@ export function readLocalConfig(opts) {
   const empty = {
     path: '', found: false, githubToken: '', modelApiKey: '', workspace: '',
     courseDir: '', tag: '', publicRepo: '', privateRepo: '', warnings: [], tried,
+    // 原始键值（含未来新增的键，比如 push_timeout_min）。
+    // ⚠️ 这里含密钥 —— 只有 readLocalConfig 会带它，localConfigView 永远不带。
+    values: {},
   }
   for (const p of tried) {
     let text = ''
@@ -168,6 +173,7 @@ export function readLocalConfig(opts) {
       privateRepo: String(v.private_repo || '').trim(),
       warnings: parsed.warnings,
       tried,
+      values: parsed.values,
     }
   }
   return empty

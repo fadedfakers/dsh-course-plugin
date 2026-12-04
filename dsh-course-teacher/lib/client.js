@@ -431,7 +431,7 @@ window.__ModuleLoader__.load({
      * 再决定发不发。带 Token 的那条形如 `git push https://x-access-token:…@github.com/…`
      * ——它只在内存里拼、只显示给人照抄，**不进 .git/config**，所以这页要明说别外传。
      */
-    function RepoPushCard({ st, onPublish, onRefreshList, onPush, onPublishAndPush }) {
+    function RepoPushCard({ st, onPublish, onRefreshList, onPush, onPublishAndPush, onCancelPush }) {
       const r = st.publishResult
       const init = st.repoInit
       const rs = st.repoStatus
@@ -469,6 +469,12 @@ window.__ModuleLoader__.load({
         h('div', { className: 'k57' }, '推送是**全量同步**：以本机 public/ 为准 —— 远端多出来、'
           + '本机没有的文件会被删掉（这是公开仓应有的行为：学生看到的就是这一份）。'
           + '如果你往 GitHub 上手动放过文件，推之前先确认它们不再需要。'),
+        // 推送目标必须**写在按钮上面**：仓名填错是最常见的一种"卡住"，
+        // 而它的表现（比对半天、然后 404）看起来像网络问题。先让人看见目的地。
+        h('div', { className: 'k57' }, '将推送到：'
+          + ((form.owner && form.name) ? ('**' + String(form.owner).trim() + '/' + String(form.name).trim() + '**') : '（还没填 owner / 仓库名）')
+          + (rs && rs.publicRepo && rs.publicRepo.remoteSafe
+            ? ('　本机公开仓的 origin 现在是 ' + rs.publicRepo.remoteSafe) : '')),
         h('div', { className: 'kca' },
           h('button', {
             className: 'k42 k11', disabled: st.busy || pushing,
@@ -497,7 +503,19 @@ window.__ModuleLoader__.load({
                 ? h('span', { className: 'k57' }, ((prog.bytes || 0) / 1048576).toFixed(1) + ' / '
                   + (prog.totalBytes / 1048576).toFixed(1) + ' MB')
                 : null,
-              prog && prog.batches ? h('span', { className: 'k57' }, '第 ' + (prog.batch || 1) + ' / ' + prog.batches + ' 批') : null),
+              prog && prog.batches ? h('span', { className: 'k57' }, '第 ' + (prog.batch || 1) + ' / ' + prog.batches + ' 批') : null,
+              // 已用时（一直走）：老师据此判断"是该等还是该取消"
+              h('span', { className: 'k57' }, '已用 ' + Math.round((prog.elapsedMs || 0) / 1000) + ' 秒'
+                + (prog.timeoutMs ? ('　上限 ' + Math.round(prog.timeoutMs / 60000) + ' 分钟') : '')),
+              // 20 秒没换阶段 = 这一句在等人：明说"在等 GitHub"，而不是让转圈自己转
+              (prog.phaseAgeMs || 0) > 20000
+                ? h('span', { className: 'k57', style: { color: 'var(--dsw-alias-state-warn-primary)' } },
+                  '（这一步已经 ' + Math.round((prog.phaseAgeMs || 0) / 1000) + ' 秒没动静 —— 多半是网络在等 GitHub 回应；'
+                  + '可以取消，重试只补差额）')
+                : null,
+              onCancelPush
+                ? h('button', { className: 'k42', onClick: () => onCancelPush() }, '取消推送')
+                : null),
             h('div', {
               style: {
                 height: '6px', borderRadius: '3px', background: 'var(--dsw-alias-bg-layer-1)',
@@ -958,7 +976,7 @@ window.__ModuleLoader__.load({
             || '全部就绪 —— 学生可以 clone 了。')))
     }
 
-    function Publish({ st, set, onRefresh, onPublish, onPlan, onRepoStatus, onRepoInit, onLoadVersion, onCompareVersion, onLoadMaterials, onSyncStatus, onCopyCmd, onBulk, onPullInbox, onPush, onPublishAndPush }) {
+    function Publish({ st, set, onRefresh, onPublish, onPlan, onRepoStatus, onRepoInit, onLoadVersion, onCompareVersion, onLoadMaterials, onSyncStatus, onCopyCmd, onBulk, onPullInbox, onPush, onPublishAndPush, onCancelPush }) {
       const s = st.staged
       /**
        * 段头：标题 + 一眼摘要 + 可折叠。
@@ -1006,7 +1024,7 @@ window.__ModuleLoader__.load({
           // ⚠️ 两个刷新 callback 名字必须分开：一个是「重读仓库状态」（只读），
           //    另一个是「重拉待发布清单」。同名的话以后串一次就是——
           //    点「刷新清单」却去读了 git 状态，界面看起来正常，只是清单永远不变。
-          h(PanelBoundary, { label: '发布与推送' }, h(RepoPushCard, { st, onPublish, onRefreshList: onRefresh, onPush, onPublishAndPush })),
+          h(PanelBoundary, { label: '发布与推送' }, h(RepoPushCard, { st, onPublish, onRefreshList: onRefresh, onPush, onPublishAndPush, onCancelPush })),
         ]),
         seg('dist', '三、分发（学生拿得到什么）', distSum, [
           // 版本卡紧跟在「发布与推送」后面：老师刚推完，下一个问题就是
@@ -2968,6 +2986,26 @@ window.__ModuleLoader__.load({
       }, [])
 
       /**
+       * 取消推送（time to kill 里那个「kill」）。
+       *
+       * 只做一件事：让宿主把这个任务标记成「不等了」，界面立刻拿到结论。
+       * 已经推上去的 blob 不会回滚 —— 所以文案说的是「重试只补差额」，
+       * 而不是「重新推一遍」（后者会让老师白等第二次）。
+       */
+      const onCancelPush = React.useCallback(async () => {
+        const jobId = (stRef.current && stRef.current.pushJob) || ''
+        if (!jobId) { set({ notice: '现在没有在跑的推送。' }); return null }
+        try {
+          const r = await api('repo.pushCancel', { jobId })
+          set({ busy: false, notice: (r && r.note) || '已取消' })
+          return r
+        } catch (err) {
+          set({ error: '取消失败：' + ((err && err.message) || String(err)) })
+          return null
+        }
+      }, [])
+
+      /**
        * 「一键发布并推送」：老师只点一次。
        *
        * 必须**按顺序**做（发布没成功就不要推）：推送一个空目录上去，
@@ -3341,7 +3379,7 @@ window.__ModuleLoader__.load({
                 onPublish, onPlan,
                 // 一键推送 / 一键发布并推送（宿主 repo.push + 轮询 repo.pushStatus）。
                 // token 从 ② 卡的表单里取，只透传给这一次请求。
-                onPush, onPublishAndPush,
+                onPush, onPublishAndPush, onCancelPush,
                 // 仓库那三块的两个动作：读状态（只读）、本机建仓（不推送）
                 onRepoStatus: loadRepo, onRepoInit,
                 // 版本卡的两个动作：读本机版本（不起子进程）、比对远端（联网，只有按钮会走）

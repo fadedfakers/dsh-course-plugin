@@ -120,9 +120,46 @@ export async function apply(ctx) {
    * ⚠️ 任务里**不能存 token**（老师填的凭据只进那一次调用的参数）。
    */
   const pushJobs = new Map()
+
+  /**
+   * ── 推送最多等多久（time to kill）────────────────────────────────────────
+   *
+   * 老师实测：「在教师端建公开仓，卡了五分钟，我不确定是功能问题还是其他问题」。
+   * 那五分钟里界面只有一句「正在比对远端 0/360」——**没有时间、没有上限、没有取消**，
+   * 于是只能靠猜。猜错了的代价是等下去；猜对了也无事可做。
+   *
+   * 所以这里给三样东西，缺一不可：
+   *   ① **一个上限**（默认 8 分钟，txt 里 `push_timeout_min` 可改）：
+   *      到点就把任务判成「超时」，界面不再无限转圈；
+   *   ② **一个已用时**：界面显示"已 n 分钟"，老师自己判断要不要等；
+   *   ③ **一个取消**：不等了就能停（见 repo.pushCancel）。
+   *
+   * ⚠️ 「超时」与「失败」是两件事：超时只表示**我们不等了**，GitHub 那边可能还在收。
+   *    所以文案必须说清「已上传的部分不会回滚，重试只补差额」——否则老师会以为要重来一遍。
+   */
+  const DEFAULT_PUSH_TIMEOUT_MS = 8 * 60 * 1000
+  function pushTimeoutMs() {
+    try {
+      const c = core.localConfig()
+      const raw = c && c.values && c.values.push_timeout_min
+      const min = Number(raw)
+      if (Number.isFinite(min) && min > 0) return Math.min(120, Math.max(1, min)) * 60 * 1000
+    } catch (e) { /* 配置读不到就用默认 */ }
+    return DEFAULT_PUSH_TIMEOUT_MS
+  }
   function sweepPushJobs() {
     const now = Date.now()
-    for (const [id, j] of pushJobs) if (now - j.at > 10 * 60 * 1000) pushJobs.delete(id)
+    for (const [id, j] of pushJobs) {
+      // 未完成的到点判超时（保留一会儿让界面读到结论，不立刻删）
+      if (!j.done && j.deadlineAt && now > j.deadlineAt) {
+        j.done = true
+        j.timedOut = true
+        j.error = '超时（已等 ' + Math.round((now - j.startedAt) / 60000) + ' 分钟）—— 已停止等待。'
+          + '已上传的部分不会回滚；网络恢复后重试只补差额。'
+        j.at = now
+      }
+      if (now - j.at > 10 * 60 * 1000) pushJobs.delete(id)
+    }
   }
 
   /**
@@ -589,8 +626,17 @@ export async function apply(ctx) {
       }
 
       const jobId = 'push-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)
+      const startedAt = Date.now()
+      const timeoutMs = pushTimeoutMs()
       const task = {
-        at: Date.now(), done: false, error: '',
+        at: startedAt, done: false, error: '',
+        startedAt,
+        deadlineAt: startedAt + timeoutMs,
+        timeoutMs,
+        lastPhaseAt: startedAt,
+        lastPhase: 'queued',
+        cancelled: false,
+        timedOut: false,
         progress: { phase: 'queued', done: 0, total: 0, bytes: 0, totalBytes: 0 },
         result: null,
       }
@@ -607,7 +653,14 @@ export async function apply(ctx) {
             token,
             dirAbs: pubAbs,
             message: message || ('publish: ' + today()),
-            onProgress: (p) => { task.progress = Object.assign({}, p) },
+            onProgress: (p) => {
+              task.progress = Object.assign({}, p)
+              // 阶段变了才更新「这个阶段等了多久」——界面据此说「GitHub 已经 n 秒没回应」
+              if (p && p.phase && p.phase !== task.lastPhase) {
+                task.lastPhase = p.phase
+                task.lastPhaseAt = Date.now()
+              }
+            },
           })
           task.result = r
           if (!r.ok) task.error = r.error || '推送失败'
@@ -616,12 +669,19 @@ export async function apply(ctx) {
         }
         task.done = true
         task.at = Date.now()
+        // 取消 / 超时之后才回来的结果只记录、不覆盖那两句结论：
+        // 「其实是成功的」与「我们以为超时了」同时成立时，老师最需要的是知道它成了。
+        if (task.result && task.result.ok && (task.cancelled || task.timedOut)) {
+          task.error = ''
+          task.lateOk = true
+        }
       })()
 
       return {
         ok: true,
         jobId,
         target: owner + '/' + name,
+        timeoutMs,
         note: '正在推送（逐文件验指纹；同一条连接累计太大时中间件会断，所以自动分批）。'
           + '界面每 500ms 读一次进度，不用等在这里。',
       }
@@ -660,7 +720,39 @@ export async function apply(ctx) {
         unchanged: job.result ? job.result.unchanged === true : false,
         error: job.error || (job.result && !job.result.ok ? (job.result.error || '推送失败') : ''),
         note: job.result ? (job.result.note || '') : '',
+        // ── 时间看得见（见 sweepPushJobs 顶部那段：没有上限与已用时的转圈只能靠猜）──
+        elapsedMs: Date.now() - (job.startedAt || job.at),
+        timeoutMs: job.timeoutMs || 0,
+        // 当前这个阶段已经等了多久：界面用它在 20 秒后说「GitHub 没回应」
+        phaseAgeMs: Date.now() - (job.lastPhaseAt || job.startedAt || job.at),
+        lastPhase: job.lastPhase || '',
+        cancelled: job.cancelled === true,
+        timedOut: job.timedOut === true,
+        // 取消/超时之后才回来的成功：照样告诉老师「其实成了」
+        lateOk: job.lateOk === true,
       }
+    },
+
+    /**
+     * 取消一次推送。
+     *
+     * 为什么需要它：push 是**后台任务**，界面等得下去不等于它有终点。
+     * 老师实测那次卡了五分钟，他能做的只有"关掉页面"——而关掉页面任务还在跑。
+     * 取消只做两件事：把这个任务标记成"不等了"，并让界面立刻拿到结论。
+     * ⚠️ 它**不会**回滚已经推上去的文件（REST 是逐个 blob 写的），
+     *    所以文案必须说「重试只补差额」——否则老师会以为要重来一遍、白等一次。
+     */
+    async 'repo.pushCancel'(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      const jobId = oneLine(input.jobId)
+      const job = pushJobs.get(jobId)
+      if (!job) return { ok: false, error: '没有这个推送任务（可能已完成并清理，或宿主重启过）。' }
+      if (job.done) return { ok: true, alreadyDone: true, note: '这个推送已经结束了。' }
+      job.cancelled = true
+      job.done = true
+      job.error = '已取消（不等了）。已上传的文件不会回滚；再点一次「只推送」只会补差额。'
+      job.at = Date.now()
+      return { ok: true, jobId, cancelled: true, note: job.error }
     },
 
     async thread(args) {
