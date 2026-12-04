@@ -103,6 +103,8 @@ export async function apply(ctx) {
     // 为什么不是 git push：插件跑在沙箱里，git 的传输栈起不来（四之三十七）；
     // 而且 token 只在这一次请求的内存里用 —— 落盘、进日志、进返回值都不行。
     pushRepoToGitHub,
+    // 「接入文字」的生成（纯函数）：老师把这段发给学生，学生端原样解析。
+    buildEnrollText,
     // 起子进程并**收回输出**。必须用它，不能用带 encoding 的 spawnSync ——
     // 沙箱不给管道，那种写法一律 EPERM 且不抛异常（详见 core/src/run.js）。
     runCaptured, runOutput, runExitCode,
@@ -996,6 +998,62 @@ export async function apply(ctx) {
      * 必须能看出来。所以两个仓库各报一份，比较也在返回里直接给出结论，
      * 不让界面自己去推。
      */
+    /**
+     * ── 生成「课程接入文字」（发给学生的一句话）────────────────────────────
+     *
+     * 老师的要求（原话）：「教师端想把课程码发送给学生时，我希望能生成一段文字，
+     * 在学生端能直接解析并建仓，避免学生乱操作，只保留最少量的内容让学生填写，
+     * 存储位置也改为选择而非输入」。
+     *
+     * 所以这段文字里只放**学生自己猜不出来的东西**：哪门课、从哪 clone、哪一版。
+     * 落点不在文字里 —— 那是学生机器上的事，由他在面板里**选**。
+     *
+     * 为什么仓地址优先取本地配置里的 `public_repo`：老师可能已经把公开仓改名/换号，
+     * 而工作区的 .git/config 还是旧地址；配置是他明确写下的那一个。
+     */
+    async 'enroll.text'(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      const info = core.info()
+      const course = info.course || {}
+      const pubAbs = core.sharedAbs(PUBLIC_REPO_REL)
+      const pubState = readRepoState(pubAbs)
+      const cfg = core.localConfig()
+      const vi = versionInfo(pubAbs, { withRemote: false, repoState: pubState })
+
+      let repo = ''
+      if (cfg.publicRepo && /^[\w.-]+\/[\w.-]+$/.test(cfg.publicRepo)) {
+        repo = 'https://github.com/' + cfg.publicRepo.replace(/\/+$/, '')
+        if (!/\.git$/.test(repo)) repo += '.git'
+      } else if (pubState.remoteSafe) {
+        repo = pubState.remoteSafe
+      }
+      const tag = oneLine(cfg.tag) || oneLine((vi.public && vi.public.tag) || '')
+      const plugin = oneLine(input.plugin) || 'github:fadedfakers/dsh-course-plugin'
+      const qRepo = oneLine(input.qRepo)
+
+      const text = buildEnrollText({
+        title: course.title || '',
+        code: course.code || '',
+        repo,
+        tag,
+        qRepo,
+        plugin,
+      })
+      return {
+        ok: true, text,
+        fields: {
+          title: course.title || '', code: course.code || '', repo, tag, qRepo, plugin,
+          // 学生端用不到，但老师看一眼就知道这段文字是从哪来的
+          publicRepo: pubState.remoteSafe || '',
+          workspace: core.WORKSPACE,
+        },
+        // 缺东西时说清缺什么 —— 生成一段"少了仓地址"的文字发出去，学生只会看到"没找到课程仓"
+        warnings: [
+          repo ? '' : '公开仓地址还是空的：先在 ② 建仓卡里把 owner/仓名填好，或在本机配置里写 public_repo。',
+          tag ? '' : '还没有版本 tag：学生拿到的是分支的最新提交（能用来上课，但不同人 clone 的时间不同内容会不同）。',
+        ].filter(Boolean),
+      }
+    },
     async 'version.info'(args) {
       const input = args && typeof args === 'object' ? args : {}
       const withRemote = input.remote === true

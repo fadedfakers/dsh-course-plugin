@@ -1460,6 +1460,13 @@ window.__ModuleLoader__.load({
       const resolved = sp.workspaceResolved !== false
       const [repo, setRepo] = React.useState('')
       const [dir, setDir] = React.useState('')
+      // 老师发的「接入文字」：学生整段粘进来，解析出仓/版本/课程码。
+      // 只让他做两件事：粘一段文字、选一个位置 —— 其余都不该由他填。
+      const [enrollRaw, setEnrollRaw] = React.useState('')
+      const [enroll, setEnroll] = React.useState(null)
+      const [tag, setTag] = React.useState('')
+      // 目录选择器（宿主 setup.browse 返回的一屏）
+      const [pick, setPick] = React.useState(null)
       // 落点**只在第一次算出来之后允许用户改**：所以这里不是「每次渲染都重置」，
       // 而是「用户没填过就用宿主给的建议」。老师定的：默认 `~/DSH-<课程码>`，向导里可改。
       const [mode, setMode] = React.useState('clone')
@@ -1504,7 +1511,7 @@ window.__ModuleLoader__.load({
         setBusy(true); setErr(''); setResult(null); setProg(null)
         let jobId = ''
         try {
-          const r = await api('setup.clone', { repo: repo, dir: dirValue })
+          const r = await api('setup.clone', { repo: repo, dir: dirValue, tag: tag })
           if (!r || !r.ok) { setErr((r && r.error) || '没能起 clone 任务（宿主没给原因）'); setBusy(false); return }
           jobId = r.jobId
           setProg(Object.assign({}, r))
@@ -1534,6 +1541,26 @@ window.__ModuleLoader__.load({
         setErr('等了 15 分钟还没跑完 —— 网络可能太慢，或者 git 卡住了。刷新面板看看，必要时换个落点重试。')
         setBusy(false)
       }
+      /** 解析老师发来的接入文字：只填仓/版本/建议落点，别的一概不让同学手打。 */
+      const doParse = async () => {
+        setBusy(true); setErr(''); setEnroll(null)
+        try {
+          const r = await api('setup.enroll', { text: enrollRaw })
+          if (!r || !r.ok) { setErr((r && r.error) || '这段文字解析不出来'); return }
+          setEnroll(r)
+          if (r.repo) setRepo(r.repo)
+          setTag(r.tag || '')
+          if (r.suggestedDir) setDir(r.suggestedDir)
+        } catch (e) { setErr('' + ((e && e.message) || e)) } finally { setBusy(false) }
+      }
+      /** 目录选择器：点进去 / 回上一级 / 跳到某个盘。 */
+      const browseTo = async (p) => {
+        try {
+          const r = await api('setup.browse', p ? { path: p } : {})
+          if (r && r.ok) setPick(r)
+          else setErr((r && r.error) || '读不到这个目录')
+        } catch (e) { setErr('' + ((e && e.message) || e)) }
+      }
       const callUse = async () => {
         setBusy(true); setErr(''); setResult(null)
         try {
@@ -1550,20 +1577,55 @@ window.__ModuleLoader__.load({
         // 「宿主说这次没找到工作区的过程」原来是 `k57`（正文色）。它是**诊断信息**，
         // 排在两句说明之间会把主张与细节混在一起，所以压成一行小字、颜色调暗。
         sp.how ? h('div', { className: 'k57' }, '这次没找到工作区的过程：' + sp.how) : null,
-        h('div', { className: 'kce' },
-          h('span', { className: 'k57' }, '公开仓地址'),
-          h('input', {
-            className: 'k61', style: { flex: '1 1 320px', maxWidth: '460px' },
-            value: repo, placeholder: 'https://github.com/<owner>/<仓名>.git（老师发的那一条）',
-            onChange: (e) => setRepo(e.target.value),
+        // ── 第一步：把老师发的那段文字整段粘进来 ──────────────────────────
+        // 学生只该做这一件事。地址/版本/课程码是**解析**出来的，不是他填的 ——
+        // 让他手打 URL 等于把"少一个 .git""写成网页地址"这类错都留给他。
+        h('div', { className: 'kce', style: { alignItems: 'flex-start' } },
+          h('span', { className: 'k57' }, '老师给的接入文字'),
+          h('textarea', {
+            className: 'k61', rows: 4, style: { flex: '1 1 420px', maxWidth: '560px', fontFamily: 'inherit' },
+            value: enrollRaw,
+            placeholder: '把老师发的那几行（【课程接入】…）整段粘到这里，然后点「解析」',
+            onChange: (e) => setEnrollRaw(e.target.value),
           })),
+        h('div', { className: 'kca' },
+          h('button', { className: 'k42', disabled: busy || !enrollRaw.trim(), onClick: doParse },
+            busy ? '处理中…' : '解析这段文字')),
+        enroll && enroll.ok
+          ? h('div', { className: 'k57' }, '解析到了：课程 ' + (enroll.title || '（未写课名）')
+            + (enroll.code ? ('（课程码 ' + enroll.code + '）') : '')
+            + ' · 版本 ' + (enroll.tag || '分支最新')
+            + ' · 仓 ' + (enroll.repo || '（文字里没写仓地址）'))
+          : null,
+        // 解析出来的地址只做**回显**：学生看得见要拿哪一份，但不必手改。
+        repo
+          ? h('div', { className: 'k57' }, '要取下来的仓：' + repo + (tag ? ('（版本 ' + tag + '）') : ''))
+          : null,
+        // ── 第二步：放哪里 —— **选**，不是**填** ───────────────────────────
         h('div', { className: 'kce' },
           h('span', { className: 'k57' }, '放到哪里'),
-          h('input', {
-            className: 'k61', style: { flex: '1 1 320px', maxWidth: '460px' },
-            value: dirValue, onChange: (e) => setDir(e.target.value),
-          })),
-        h('div', { className: 'k57' }, '默认落在这里（可以改）：' + suggestedDir),
+          h('span', { className: 'k64', style: { margin: 0, fontWeight: 400 } }, dirValue),
+          h('button', { className: 'k42', disabled: busy, onClick: () => browseTo(dir || '') }, '选择位置…')),
+        pick
+          ? h('div', { className: 'kcb', style: { marginTop: '6px' } },
+            h('div', { className: 'kc8' },
+              h('span', { className: 'k57' }, '当前：' + pick.dir),
+              h('span', { className: 'k54' }),
+              pick.parent ? h('button', { className: 'k42', onClick: () => browseTo(pick.parent) }, '上一级') : null,
+              h('button', { className: 'k42 k11', onClick: () => { setDir(pick.dir); setPick(null) } }, '就用这个目录'),
+              h('button', { className: 'k42', onClick: () => setPick(null) }, '收起')),
+            (pick.drives && pick.drives.length)
+              ? h('div', { className: 'kce' }, h('span', { className: 'k57' }, '盘符'),
+                pick.drives.map((d) => h('button', { key: d.path, className: 'k42', onClick: () => browseTo(d.path) }, d.name)))
+              : null,
+            (pick.items && pick.items.length)
+              ? h('div', { className: 'kce', style: { flexWrap: 'wrap' } },
+                pick.items.slice(0, 200).map((it) => h('button', {
+                  key: it.path, className: 'k42', title: it.path, onClick: () => browseTo(it.path),
+                }, '📁 ' + it.name + '/')))
+              : h('div', { className: 'k57' }, '这个目录下面没有子目录。'))
+          : null,
+        h('div', { className: 'k57' }, '默认建议放在 ' + suggestedDir + '（点「选择位置…」可以换）。'),
         h('div', { className: 'kca' },
           // 主按钮：实心品牌蓝 + 白字（panel.css 的 --accent / --on-accent）。
           // 这里额外加粗并给一个最小宽度 —— 上一版它和旁边的次级按钮长得太像，

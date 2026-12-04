@@ -25,6 +25,9 @@
  */
 import path from 'node:path'
 
+/** 收成一行、去掉多余空白（本文件里多处要「人话字段」的统一口径）。 */
+function oneLine(v) { return String(v == null ? '' : v).replace(/\s+/g, ' ').trim() }
+
 /** 目标目录现状的四种情况。**分开命名**是因为四者对用户意味着完全不同的动作。 */
 export const DIR_STATE = {
   ABSENT: 'absent',        // 不存在 —— 直接 clone，最顺的一档
@@ -233,7 +236,15 @@ export function judgeTarget(state) {
  * 要钉版本的学生用老师给的那条 `--branch <tag>` 命令（见 version.js），
  * 两条路不要混 —— 混了会出现「向导 clone 了 main、老师以为大家在同一版」。
  */
-export function cloneArgs(remote, dirAbs) {
+export function cloneArgs(remote, dirAbs, tag) {
+  const t = String(tag == null ? '' : tag).trim()
+  // 老师给的接入文字里带 `版本 = v1.0.0` 时，学生就该**一次拿到那一版**，
+  // 而不是先 clone main 再看到「和老师不一样」。
+  // 只在 tag 合法（GitHub 的 ref 名允许的这些字符）时加 --branch，
+  // 否则宁可退回整仓 clone —— 一条带非法 ref 的命令会让学生卡在一个看不懂的 git 报错上。
+  if (t && /^[A-Za-z0-9._/-]{1,64}$/.test(t) && !/\.\./.test(t) && t[0] !== '-') {
+    return ['clone', '--progress', '--branch', t, remote, dirAbs]
+  }
   return ['clone', '--progress', remote, dirAbs]
 }
 
@@ -338,4 +349,94 @@ export function explainCloneOutput(r, name) {
       ? '—— 连不上远端。看看网络或代理，然后重试（重试是有用的）。'
       : '')
   return { ok: false, why: 'git clone 失败（exit ' + code + '）：' + (tail || '（没有输出）') + hint + '　仓名：' + name }
+}
+/**
+ * ── 「接入文字」：老师发给学生的一段话，学生端直接解析 ──────────────────────
+ *
+ * 老师的原话：「教师端想把课程码发送给学生时，我希望能生成一段文字，在学生端能直接解析
+ * 并建仓，避免学生乱操作，只保留最少量的内容让选生填写，存储位置也改为选择而非输入」。
+ *
+ * 为什么不是"一条 URL"：学生要的东西有四样（哪门课、从哪 clone、哪一版、提问推到哪），
+ * 而其中三样是他**不该也不能自己猜**的。让他在四个输入框里各填一次，出错的方式有四种，
+ * 而且每一种的报错看起来都像"网络问题"。
+ *
+ * 格式刻意做成**人能读、机器也能读**的 key = value（不是 JSON）：
+ *   · 老师会把它贴到群里 —— JSON 里那些括号引号在聊天记录里被换行折断过；
+ *   · 学生端解析用同一份键名，多一个未知键就忽略、少一个就用默认值。
+ *
+ *   【课程接入】深度学习课程
+ *   课程码 = DL2026
+ *   课程仓 = https://github.com/fadedfakers/DSH-algorithm.git
+ *   版本   = v1.0.0
+ *   提问仓 = https://github.com/fadedfakers/course-q-songwenbo.git
+ *   插件   = github:fadedfakers/dsh-course-plugin
+ */
+const ENROLL_KEYS = {
+  '课程码': 'code', code: 'code',
+  '课程仓': 'repo', repo: 'repo', '公开仓': 'repo', url: 'repo',
+  '版本': 'tag', tag: 'tag', version: 'tag',
+  '提问仓': 'qRepo', qrepo: 'qRepo', question_repo: 'qRepo',
+  '插件': 'plugin', plugin: 'plugin',
+  '课程名': 'title', title: 'title',
+}
+
+/** 生成接入文字（老师端用）。字段缺的就不写这一行 —— 少一行比写错一行好。 */
+export function buildEnrollText(info) {
+  const i = info || {}
+  const lines = []
+  const title = String(i.title || '').trim()
+  lines.push('【课程接入】' + (title || '本课程'))
+  if (i.code) lines.push('课程码 = ' + String(i.code).trim())
+  if (i.repo) lines.push('课程仓 = ' + String(i.repo).trim())
+  if (i.tag) lines.push('版本 = ' + String(i.tag).trim())
+  if (i.qRepo) lines.push('提问仓 = ' + String(i.qRepo).trim())
+  if (i.plugin) lines.push('插件 = ' + String(i.plugin).trim())
+  lines.push('')
+  lines.push('把这几行整段复制到「鼹鼠仔」面板的接入框里，点「开始接入」，剩下的它自己做完。')
+  return lines.join('\n')
+}
+
+/**
+ * 解析接入文字（学生端用）。**必须宽容**：
+ *   · 全角冒号/等号、中文空格、行首空白、CRLF、微信贴过来的引用前缀（"> "）都要认；
+ *   · 只有一行裸 URL 时也要能用（老师可能只发了地址）；
+ *   · 键名大小写不敏感。
+ * 解析不出来时给的是**能照着改**的话，而不是"格式错误"。
+ */
+export function parseEnrollText(text) {
+  const raw = String(text == null ? '' : text)
+  if (!raw.trim()) return { ok: false, error: '还没粘接入文字。把老师发的那几行整段粘进来就行。' }
+  const out = { ok: false, code: '', repo: '', tag: '', qRepo: '', plugin: '', title: '' }
+  for (let line of raw.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    line = line.replace(/^[\s>*\-]+/, '').replace(/[：:]/g, ':').trim()
+    if (!line) continue
+    // 标题行：【课程接入】深度学习课程
+    const mTitle = /^【\s*课程接入\s*】(.*)$/.exec(line)
+    if (mTitle) { out.title = oneLine(mTitle[1]) || ''; continue }
+    // 裸 URL 行：**必须先于 key=value 判** —— "https://…" 里也有冒号，
+    // 否则会被当成 `https = //…` 这种键值（键名不认识 → 整行被忽略），
+    // 而老师只发一条地址是最常见的用法之一。
+    if (/^https?:\/\//i.test(line)) {
+      if (!out.repo) out.repo = oneLine(line)
+      continue
+    }
+    // key = value / key : value
+    const kv = /^([^=:=]{1,12})\s*[=:]\s*(.+)$/.exec(line)
+    if (kv) {
+      const key = kv[1].trim().toLowerCase().replace(/\s+/g, '')
+      const val = oneLine(kv[2])
+      const canon = ENROLL_KEYS[key] || ENROLL_KEYS[kv[1].trim()] || ''
+      if (canon && val) out[canon] = val
+      continue
+    }
+
+  }
+  if (!out.repo) return { ok: false, error: '这段文字里没找到课程仓地址（要有「课程仓 = https://…」这一行）。' }
+  // 仓地址最后过一遍 parseRepoInput：带 token 的地址会被拒（那条纪律没变）
+  const parsed = parseRepoInput(out.repo)
+  if (!parsed.ok) return { ok: false, error: parsed.error }
+  out.repo = parsed.remote
+  out.repoName = parsed.name
+  out.ok = true
+  return out
 }

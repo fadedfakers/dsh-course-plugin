@@ -48,6 +48,7 @@ import { readRepoState, parseAheadBehind, parseChangedPaths } from './repo.js'
 import {
   parseRepoInput, defaultTargetDir, inspectTarget, judgeTarget, WORKSPACE_MARKER,
   courseConfigFromIndex, cloneArgs, versionArgs, explainCloneOutput,
+  buildEnrollText, parseEnrollText,
   parseGitProgress, phaseLabel,
 } from './setup.js'
 // 媒体的取用策略（本地优先 → 远程回退 → 落缓存）。纯函数放这里，
@@ -1344,6 +1345,9 @@ export function createCore(ctx, opts) {
     const parsed = parseRepoInput(repoInput)
     if (!parsed.ok) return { ok: false, step: 'parse', error: parsed.error }
     const wantDir = oneLine(input.dir) || defaultTargetDir(os.homedir(), parsed.name, COURSE.code)
+    // 版本：老师给的接入文字里写了 `版本 = v1.0.0`，学生就该一次拿到那一版。
+    // 合法性由 cloneArgs 再过一遍（非法 ref 会被丢掉，退回整仓 clone）。
+    const tag = oneLine(input && input.tag)
     const target = path.resolve(wantDir)
     const state = inspectTarget(target, {
       exists: (p) => fs.existsSync(p),
@@ -1374,7 +1378,7 @@ export function createCore(ctx, opts) {
       }
     }
     fs.mkdirSync(path.dirname(target), { recursive: true })
-    const args = cloneArgs(parsed.remote, target)
+    const args = cloneArgs(parsed.remote, target, plan.tag)
     const cloneArgv = gitArgv(git, args)
     const r = runCaptured(cloneArgv.cmd, cloneArgv.args, { timeout: 600000, hintDir: findWriteHint() })
     const explained = explainCloneOutput(r, parsed.name)
@@ -1410,6 +1414,9 @@ export function createCore(ctx, opts) {
   function setupUse(input) {
     const wantDir = oneLine(input.dir)
     if (!wantDir) return { ok: false, step: 'parse', error: '还没填目录。' }
+    // 版本：老师给的接入文字里写了 `版本 = v1.0.0`，学生就该一次拿到那一版。
+    // 合法性由 cloneArgs 再过一遍（非法 ref 会被丢掉，退回整仓 clone）。
+    const tag = oneLine(input && input.tag)
     const target = path.resolve(wantDir)
     if (!fs.existsSync(target)) {
       return { ok: false, step: 'inspect', error: '这个目录不存在：' + target }
@@ -1443,6 +1450,9 @@ export function createCore(ctx, opts) {
     const parsed = parseRepoInput(repoInput)
     if (!parsed.ok) return { ok: false, step: 'parse', error: parsed.error }
     const wantDir = oneLine(input && input.dir) || defaultTargetDir(os.homedir(), parsed.name, COURSE.code)
+    // 版本：老师给的接入文字里写了 `版本 = v1.0.0`，学生就该一次拿到那一版。
+    // 合法性由 cloneArgs 再过一遍（非法 ref 会被丢掉，退回整仓 clone）。
+    const tag = oneLine(input && input.tag)
     const target = path.resolve(wantDir)
     const state = inspectTarget(target, {
       exists: (p) => fs.existsSync(p),
@@ -1457,7 +1467,7 @@ export function createCore(ctx, opts) {
         useExisting: verdict.mode === 'use-existing',
       }
     }
-    return { ok: true, parsed, target, state }
+    return { ok: true, parsed, target, state, tag }
   }
 
   /**
@@ -1554,7 +1564,7 @@ export function createCore(ctx, opts) {
     fs.mkdirSync(path.dirname(target), { recursive: true })
 
     // ── 真正跑 clone：输出重定向到文件，边跑边读 ──
-    const args = cloneArgs(parsed.remote, target)
+    const args = cloneArgs(parsed.remote, target, plan.tag)
     job.step = '正在 clone'
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cip-clone-'))
     const outPath = path.join(tmp, 'out.txt')
@@ -2005,6 +2015,58 @@ export function createCore(ctx, opts) {
       return Object.assign({ ok: true, async: true, jobId }, cloneProgress(jobId))
     },
     'setup.progress': async (args) => cloneProgress(args && args.jobId),
+    /**
+     * 解析老师发来的「接入文字」。
+     *
+     * 学生端只做一件事：把这段文字整段粘进来。这里把它拆成
+     * 课程名/课程码/课程仓/版本/提问仓，并**顺便算出建议落点**
+     * （`~/DSH-<课程码>`）—— 学生不需要自己拼路径，也不需要懂 URL。
+     */
+    'setup.enroll': async (args) => {
+      const input = args && typeof args === 'object' ? args : {}
+      const r = parseEnrollText(input.text)
+      if (!r.ok) return r
+      const suggestedDir = defaultTargetDir(os.homedir(), r.repoName || '', r.code || COURSE.code || '')
+      return Object.assign({ ok: true }, r, { suggestedDir })
+    },
+    /**
+     * 目录浏览（给向导的「选个位置」用）。
+     *
+     * 老师的要求：**存储位置改为选择而非输入**。输入路径是最容易出错的
+     * 一种交互（少一层、盘符写错、中文空格），而错的后果是 clone 到一个奇怪的
+     * 地方、下次面板又找不到。
+     *
+     * 只列目录、不读文件内容；不传 path 时从用户主目录开始（Windows 下额外给盘符）。
+     */
+    'setup.browse': async (args) => {
+      const input = args && typeof args === 'object' ? args : {}
+      const want = oneLine(input.path)
+      const dir = want ? path.resolve(want) : os.homedir()
+      let items = []
+      try {
+        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue
+          if (e.name === 'node_modules' || e.name[0] === '.') continue
+          items.push({ name: e.name, path: path.join(dir, e.name) })
+        }
+      } catch (e) {
+        return { ok: false, error: '读不到这个目录：' + dir + '（' + oneLine(e && e.message) + '）' }
+      }
+      items.sort((a, b) => a.name.localeCompare(b.name))
+      const parent = path.dirname(dir)
+      // Windows：把盘符也列出来，否则学生从主目录没法走到 D:/
+      const drives = []
+      if (process.platform === 'win32') {
+        for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
+          const p = letter + ':\\'
+          try { if (fs.existsSync(p)) drives.push({ name: letter + ':', path: p }) } catch (e) { /* 没有这个盘 */ }
+        }
+      }
+      return {
+        ok: true, dir, parent: parent === dir ? '' : parent, items, drives,
+        sep: path.sep,
+      }
+    },
     'setup.use': async (args) => setupUse(args && typeof args === 'object' ? args : {}),
     // 「资料」页的数据源。与 setup.* 放在一起的理由一样：
     // 它是**两端都要有**的内核能力（学生要下载、老师要核对清单），

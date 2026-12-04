@@ -739,6 +739,44 @@ window.__ModuleLoader__.load({
           : h('div', { className: 'k57' }, '还没有能发给学生的命令 —— 公开仓要么还没在本机准备好，要么还没连到 GitHub（见上面②建仓卡）。'))
     }
 
+    /**
+     * 「⑩ 发给学生的接入文字」：一段话，学生端整段解析后自己建仓。
+     *
+     * 老师的要求：把课程码发给学生时，生成一段**学生能直接解析**的文字，
+     * 让他"只粘一次、只选一个目录"，而不是照着群消息手打 URL / 版本 / 路径。
+     */
+    function EnrollTextCard({ st, set, onGen }) {
+      const r = st.enrollText
+      const [copied, setCopied] = React.useState('')
+      const copy = (text) => {
+        let ok = false
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text); ok = true
+          }
+        } catch (e) { ok = false }
+        setCopied(ok ? text : ('手抄：' + text.slice(0, 40) + '…'))
+      }
+      return h('div', { className: 'kcb' },
+        h('div', { className: 'k64' }, '⑩ 发给学生的接入文字'),
+        h('div', { className: 'kd1' }, '生成一段文字发给学生：他打开面板 → 整段粘进「老师给的接入文字」→ 解析 → '
+          + '选个位置 → 开始接入。**地址、版本、课程码都不需要他手打**。'),
+        h('div', { className: 'kca' },
+          h('button', { className: 'k42 k11', disabled: st.busy, onClick: () => onGen() },
+            st.busy ? '处理中…' : (r ? '重新生成' : '生成接入文字'))),
+        r && r.text
+          ? h('div', null,
+            h('pre', { className: 'k39', style: { maxHeight: '220px', overflow: 'auto' } }, r.text),
+            h('div', { className: 'kca' },
+              h('button', { className: 'k42', onClick: () => copy(r.text) },
+                copied === r.text ? '已复制 ✓' : '复制这段文字'),
+              copied && copied !== r.text ? h('span', { className: 'k57' }, copied) : null),
+            (r.warnings || []).length
+              ? h('div', { className: 'k57' }, (r.warnings || []).map((w) => '⚠ ' + w).join('　'))
+              : null)
+          : null)
+    }
+
     // ── 发布：问题池同步（两台教师机之间）──
     /**
      * 老师实测出来的那条（原话）：
@@ -976,7 +1014,7 @@ window.__ModuleLoader__.load({
             || '全部就绪 —— 学生可以 clone 了。')))
     }
 
-    function Publish({ st, set, onRefresh, onPublish, onPlan, onRepoStatus, onRepoInit, onLoadVersion, onCompareVersion, onLoadMaterials, onSyncStatus, onCopyCmd, onBulk, onPullInbox, onPush, onPublishAndPush, onCancelPush }) {
+    function Publish({ st, set, onRefresh, onPublish, onPlan, onRepoStatus, onRepoInit, onLoadVersion, onCompareVersion, onLoadMaterials, onSyncStatus, onCopyCmd, onBulk, onPullInbox, onPush, onPublishAndPush, onCancelPush, onGenEnroll }) {
       const s = st.staged
       /**
        * 段头：标题 + 一眼摘要 + 可折叠。
@@ -1033,6 +1071,7 @@ window.__ModuleLoader__.load({
           // 那个动作是纯读盘的，而版本比对要联网（上一轮为此打红过验收）。
           h(PanelBoundary, { label: '版本' }, h(VersionCard, { st, onLoadVersion, onCompareVersion })),
           h(PanelBoundary, { label: '资料清单' }, h(TeacherMaterials, { st, onReload: onLoadMaterials })),
+          h(PanelBoundary, { label: '接入文字' }, h(EnrollTextCard, { st, set, onGen: onGenEnroll })),
           // ⚠️ 同步卡紧接在资料后面、**在④材料归位之前**：老师在这一页的动作顺序是
           //    「发出去 → 学生问 → 我答 → 同事那台也要看到」。前三步都在这一页完成，
           //    而第四步过去**这一页根本不提** —— 这就是老师实测出来「同事看得到、
@@ -2033,6 +2072,13 @@ window.__ModuleLoader__.load({
       const resolved = sp.workspaceResolved !== false
       const [repo, setRepo] = React.useState('')
       const [dir, setDir] = React.useState('')
+      // 老师发的「接入文字」：学生整段粘进来，解析出仓/版本/课程码。
+      // 只让他做两件事：粘一段文字、选一个位置 —— 其余都不该由他填。
+      const [enrollRaw, setEnrollRaw] = React.useState('')
+      const [enroll, setEnroll] = React.useState(null)
+      const [tag, setTag] = React.useState('')
+      // 目录选择器（宿主 setup.browse 返回的一屏）
+      const [pick, setPick] = React.useState(null)
       // 落点**只在第一次算出来之后允许用户改**：所以这里不是「每次渲染都重置」，
       // 而是「用户没填过就用宿主给的建议」。老师定的：默认 `~/DSH-<课程码>`，向导里可改。
       const [mode, setMode] = React.useState('clone')
@@ -2077,7 +2123,7 @@ window.__ModuleLoader__.load({
         setBusy(true); setErr(''); setResult(null); setProg(null)
         let jobId = ''
         try {
-          const r = await api('setup.clone', { repo: repo, dir: dirValue })
+          const r = await api('setup.clone', { repo: repo, dir: dirValue, tag: tag })
           if (!r || !r.ok) { setErr((r && r.error) || '没能起 clone 任务（宿主没给原因）'); setBusy(false); return }
           jobId = r.jobId
           setProg(Object.assign({}, r))
@@ -2107,6 +2153,26 @@ window.__ModuleLoader__.load({
         setErr('等了 15 分钟还没跑完 —— 网络可能太慢，或者 git 卡住了。刷新面板看看，必要时换个落点重试。')
         setBusy(false)
       }
+      /** 解析老师发来的接入文字：只填仓/版本/建议落点，别的一概不让同学手打。 */
+      const doParse = async () => {
+        setBusy(true); setErr(''); setEnroll(null)
+        try {
+          const r = await api('setup.enroll', { text: enrollRaw })
+          if (!r || !r.ok) { setErr((r && r.error) || '这段文字解析不出来'); return }
+          setEnroll(r)
+          if (r.repo) setRepo(r.repo)
+          setTag(r.tag || '')
+          if (r.suggestedDir) setDir(r.suggestedDir)
+        } catch (e) { setErr('' + ((e && e.message) || e)) } finally { setBusy(false) }
+      }
+      /** 目录选择器：点进去 / 回上一级 / 跳到某个盘。 */
+      const browseTo = async (p) => {
+        try {
+          const r = await api('setup.browse', p ? { path: p } : {})
+          if (r && r.ok) setPick(r)
+          else setErr((r && r.error) || '读不到这个目录')
+        } catch (e) { setErr('' + ((e && e.message) || e)) }
+      }
       const callUse = async () => {
         setBusy(true); setErr(''); setResult(null)
         try {
@@ -2123,20 +2189,55 @@ window.__ModuleLoader__.load({
         // 「宿主说这次没找到工作区的过程」原来是 `k57`（正文色）。它是**诊断信息**，
         // 排在两句说明之间会把主张与细节混在一起，所以压成一行小字、颜色调暗。
         sp.how ? h('div', { className: 'k57' }, '这次没找到工作区的过程：' + sp.how) : null,
-        h('div', { className: 'kce' },
-          h('span', { className: 'k57' }, '公开仓地址'),
-          h('input', {
-            className: 'k61', style: { flex: '1 1 320px', maxWidth: '460px' },
-            value: repo, placeholder: 'https://github.com/<owner>/<仓名>.git（老师发的那一条）',
-            onChange: (e) => setRepo(e.target.value),
+        // ── 第一步：把老师发的那段文字整段粘进来 ──────────────────────────
+        // 学生只该做这一件事。地址/版本/课程码是**解析**出来的，不是他填的 ——
+        // 让他手打 URL 等于把"少一个 .git""写成网页地址"这类错都留给他。
+        h('div', { className: 'kce', style: { alignItems: 'flex-start' } },
+          h('span', { className: 'k57' }, '老师给的接入文字'),
+          h('textarea', {
+            className: 'k61', rows: 4, style: { flex: '1 1 420px', maxWidth: '560px', fontFamily: 'inherit' },
+            value: enrollRaw,
+            placeholder: '把老师发的那几行（【课程接入】…）整段粘到这里，然后点「解析」',
+            onChange: (e) => setEnrollRaw(e.target.value),
           })),
+        h('div', { className: 'kca' },
+          h('button', { className: 'k42', disabled: busy || !enrollRaw.trim(), onClick: doParse },
+            busy ? '处理中…' : '解析这段文字')),
+        enroll && enroll.ok
+          ? h('div', { className: 'k57' }, '解析到了：课程 ' + (enroll.title || '（未写课名）')
+            + (enroll.code ? ('（课程码 ' + enroll.code + '）') : '')
+            + ' · 版本 ' + (enroll.tag || '分支最新')
+            + ' · 仓 ' + (enroll.repo || '（文字里没写仓地址）'))
+          : null,
+        // 解析出来的地址只做**回显**：学生看得见要拿哪一份，但不必手改。
+        repo
+          ? h('div', { className: 'k57' }, '要取下来的仓：' + repo + (tag ? ('（版本 ' + tag + '）') : ''))
+          : null,
+        // ── 第二步：放哪里 —— **选**，不是**填** ───────────────────────────
         h('div', { className: 'kce' },
           h('span', { className: 'k57' }, '放到哪里'),
-          h('input', {
-            className: 'k61', style: { flex: '1 1 320px', maxWidth: '460px' },
-            value: dirValue, onChange: (e) => setDir(e.target.value),
-          })),
-        h('div', { className: 'k57' }, '默认落在这里（可以改）：' + suggestedDir),
+          h('span', { className: 'k64', style: { margin: 0, fontWeight: 400 } }, dirValue),
+          h('button', { className: 'k42', disabled: busy, onClick: () => browseTo(dir || '') }, '选择位置…')),
+        pick
+          ? h('div', { className: 'kcb', style: { marginTop: '6px' } },
+            h('div', { className: 'kc8' },
+              h('span', { className: 'k57' }, '当前：' + pick.dir),
+              h('span', { className: 'k54' }),
+              pick.parent ? h('button', { className: 'k42', onClick: () => browseTo(pick.parent) }, '上一级') : null,
+              h('button', { className: 'k42 k11', onClick: () => { setDir(pick.dir); setPick(null) } }, '就用这个目录'),
+              h('button', { className: 'k42', onClick: () => setPick(null) }, '收起')),
+            (pick.drives && pick.drives.length)
+              ? h('div', { className: 'kce' }, h('span', { className: 'k57' }, '盘符'),
+                pick.drives.map((d) => h('button', { key: d.path, className: 'k42', onClick: () => browseTo(d.path) }, d.name)))
+              : null,
+            (pick.items && pick.items.length)
+              ? h('div', { className: 'kce', style: { flexWrap: 'wrap' } },
+                pick.items.slice(0, 200).map((it) => h('button', {
+                  key: it.path, className: 'k42', title: it.path, onClick: () => browseTo(it.path),
+                }, '📁 ' + it.name + '/')))
+              : h('div', { className: 'k57' }, '这个目录下面没有子目录。'))
+          : null,
+        h('div', { className: 'k57' }, '默认建议放在 ' + suggestedDir + '（点「选择位置…」可以换）。'),
         h('div', { className: 'kca' },
           // 主按钮：实心品牌蓝 + 白字（panel.css 的 --accent / --on-accent）。
           // 这里额外加粗并给一个最小宽度 —— 上一版它和旁边的次级按钮长得太像，
@@ -2992,6 +3093,19 @@ window.__ModuleLoader__.load({
        * 已经推上去的 blob 不会回滚 —— 所以文案说的是「重试只补差额」，
        * 而不是「重新推一遍」（后者会让老师白等第二次）。
        */
+      /** 生成「接入文字」（⑩ 卡）。宿主算、界面只显示与复制。 */
+      const onGenEnroll = React.useCallback(async () => {
+        set({ busy: true, error: '' })
+        try {
+          const r = await api('enroll.text', {})
+          set({ busy: false, enrollText: r, notice: (r && r.warnings && r.warnings.length) ? '接入文字已生成（有提醒见卡片）' : '接入文字已生成' })
+          return r
+        } catch (err) {
+          set({ busy: false, error: '生成接入文字失败：' + ((err && err.message) || String(err)) })
+          return null
+        }
+      }, [])
+
       const onCancelPush = React.useCallback(async () => {
         const jobId = (stRef.current && stRef.current.pushJob) || ''
         if (!jobId) { set({ notice: '现在没有在跑的推送。' }); return null }
@@ -3379,7 +3493,7 @@ window.__ModuleLoader__.load({
                 onPublish, onPlan,
                 // 一键推送 / 一键发布并推送（宿主 repo.push + 轮询 repo.pushStatus）。
                 // token 从 ② 卡的表单里取，只透传给这一次请求。
-                onPush, onPublishAndPush, onCancelPush,
+                onPush, onPublishAndPush, onCancelPush, onGenEnroll,
                 // 仓库那三块的两个动作：读状态（只读）、本机建仓（不推送）
                 onRepoStatus: loadRepo, onRepoInit,
                 // 版本卡的两个动作：读本机版本（不起子进程）、比对远端（联网，只有按钮会走）
