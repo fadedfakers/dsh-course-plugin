@@ -37,6 +37,8 @@ import { cached, statOf, sameStat, clearCache, cacheInfo, cacheDir } from './cac
 import { resolveLayout, layoutReport } from './layout.js'
 // 版本控制信息：这套面板与课程内容是哪个版本发出去的（老师要据此给学生一条克隆命令）
 import { versionInfo, versionSummary } from './version.js'
+// 教师端本地配置（明文 txt）：课程位置/仓库 tag/凭据都由它来，见 localcfg.js 顶部。
+import { readLocalConfig, localConfigView } from './localcfg.js'
 // 仓库事实（读 .git/config 与 HEAD）+ 两个解析器。
 // ⚠️ `parseAheadBehind` 必须是**严格锚定**的那一版（见 repo.js 的注释：
 //    宽松正则会从提交日期里抓出"领先 8、落后 19"，而看起来毫无破绽）。
@@ -191,24 +193,30 @@ export function resolveWorkspace(opts = {}) {
   // 1. 直接指定课程目录
   if (process.env.CIP_COURSE_DIR) push('环境变量 CIP_COURSE_DIR', process.env.CIP_COURSE_DIR, '')
 
-  // 2/3. 根目录（+ 可选课程码）
-  const roots = []
-  if (process.env.CIP_WORKSPACE) roots.push(['环境变量 CIP_WORKSPACE', process.env.CIP_WORKSPACE])
-  const wf = process.env.CIP_WORKSPACE_FILE || path.join(os.homedir(), '.dsh', 'cip-workspace.txt')
-  const fromFile = readWorkspaceFile(wf)
-  if (fromFile) roots.push(['配置文件 ' + wf, fromFile])
-  // 内置兜底只在**真的配了一个**时才进候选（见 DEFAULT_WORKSPACE 的注释：
-  // 它现在是空串，一台没配过的新机器不该被塞进任何一个目录）。
-  if (defaultWorkspace) roots.push(['内置默认值', defaultWorkspace])
+  // 1b. 本地配置文件（`~/.dsh/course-teacher.txt`）：
+  //     老师的要求是「课程位置直接读取，不要来回改环境变量」。
+  //     ⚠️ 优先级必须**低于**所有环境变量（CIP_COURSE_DIR / CIP_WORKSPACE）：
+  //        显式环境变量是"这一次就要它"的意思，测试与多开也都靠它；
+  //        配置文件是"平时用这个"。第一版把它排在 CIP_WORKSPACE 前面，
+  //        路由校验立刻红了 —— 设了 CIP_WORKSPACE 临时目录，却被真实配置挡住。
+  const localCfg = readLocalConfig()
+  const cfgCourse = localCfg.courseDir || ''
+  const cfgRoot = localCfg.workspace || ''
 
+  // 2/3/4. 工作区来源，**严格按这个顺序**（显式 env > 本地配置 > 指针文件 > 内置兜底）：
+  //   · 环境变量是「这一次就要它」：测试、多开、临时指路都靠它；
+  //   · 本地配置（course-teacher.txt）才是老师平时改的那一处；
+  //   · cip-workspace.txt 是向导写的那份，最后兜底。
+  // 每个"根"都要先试 课程/<码> 子目录、最后才试根目录本身 —— 共享式布局里
+  // 根目录也有 课程中心/（共享内容），顺序反了就永远选不到子课程。
   const codes = []
   if (process.env.CIP_COURSE_CODE) codes.push(process.env.CIP_COURSE_CODE)
-  // 没指定课程码时，**自动**挑：根目录下有「课程/」就用其中第一个（单课程时就是它）
-  for (const [how, root] of roots) {
+
+  /** 最后试过的那个"根"：一个候选都没通过时，它比"配置文件路径"更像答案。 */
+  let lastRootDir = ''
+  const pushRoot = (how, root) => {
     const absRoot = path.resolve(root)
-    // 顺序很重要：**先试课程码子目录，最后才试根目录本身**。
-    // 共享式布局里根目录也有 课程中心/（共享内容），
-    // 若把根目录排在前面，就会永远选不到「课程/<码>」那个课程目录。
+    lastRootDir = absRoot
     for (const code of codes) push(how + ' + 课程码 ' + code, absRoot, code)
     const found = listCourses(absRoot)
     for (const c of found) push(how + ' → 课程/' + c.code, absRoot, c.code)
@@ -216,6 +224,16 @@ export function resolveWorkspace(opts = {}) {
     if (!found.length) push(how + '（单课程布局）', absRoot, '')
   }
 
+  if (process.env.CIP_WORKSPACE) pushRoot('环境变量 CIP_WORKSPACE', process.env.CIP_WORKSPACE)
+  // cfgCourse 是「这个目录本身是课程」，与 CIP_COURSE_DIR 同义
+  if (cfgCourse) push('本地配置 course_dir', cfgCourse, '')
+  if (cfgRoot) pushRoot('本地配置 workspace', cfgRoot)
+  const wf = process.env.CIP_WORKSPACE_FILE || path.join(os.homedir(), '.dsh', 'cip-workspace.txt')
+  const fromFile = readWorkspaceFile(wf)
+  if (fromFile) pushRoot('配置文件 ' + wf, fromFile)
+  // 内置兜底只在**真的配了一个**时才进候选（见 DEFAULT_WORKSPACE 的注释：
+  // 它现在是空串，一台没配过的新机器不该被塞进任何一个目录）。
+  if (defaultWorkspace) pushRoot('内置默认值', defaultWorkspace)
   for (const [how, dir, code] of candidates) {
     const abs = code ? path.join(path.resolve(dir), COURSE_HOME_DIR, code) : path.resolve(dir)
     let target = abs
@@ -253,7 +271,14 @@ export function resolveWorkspace(opts = {}) {
   // ⚠️ 没有任何候选时**不能**回落到 `path.resolve('')` —— 那是进程的工作目录，
   //    等于又写死一个「运行时恰好站在哪」的路径，比原来那个更难查。
   //    所以这里落到**配置文件名本身**（一个明确不存在、且能安全拼接的路径）。
-  const fallback = roots.length ? roots[roots.length - 1][1] : wf
+  // 注意：这里不能再引用 `roots`（改成 pushRoot 之后它已经不存在了）。
+  // 优先落到「本地配置里写的课程位置」，其次是指针文件本身 —— 两者都明确不存在或
+  // 未通过校验，能安全拼接，也不会变成「进程恰好站在哪」。
+  // 顺序有讲究：最后试过的那个「根」比配置文件路径更像答案 —— 它是用户**真的配过**的
+  // 目录，只是缺 课程结构索引.json（例如刚 clone 下来还没装全）。退到"配置文件路径"
+  // 只在连根都没有时发生（新机器）。这条曾经写错一次：媒体探针的假工作区没有索引文件，
+  // 靠这一档兜底才跑得起来，改成只回落到文件路径后它 18 条断言集体变红。
+  const fallback = lastRootDir || cfgCourse || cfgRoot || wf
   return {
     dir: path.resolve(fallback),
     courseDir: path.resolve(fallback),
@@ -3084,6 +3109,13 @@ export function createCore(ctx, opts) {
     COURSE_DIR, PRIVATE_RELS,
     courseAbs: (rel) => path.join(COURSE_DIR, rel),
     sharedAbs: (rel) => path.join(WORKSPACE, rel),
+    // 本地配置（明文 txt）：
+    //   · localConfig()   —— **含密钥**，只给宿主自己用（推送/建仓时取 token）；
+    //   · localConfigView() —— 安全视图，给界面/日志（一个密钥字段都没有）。
+    // 两个函数**分开**是刻意的：调用方想显示状态时只能用 View，
+    // 于是「顺手把 token 塞进返回值」这条路在类型上就不存在。
+    localConfig: () => readLocalConfig(),
+    localConfigView: () => localConfigView(),
     // 文件
     abs, readText, writeText, writeBytes, exists, listDir,
     // 课程

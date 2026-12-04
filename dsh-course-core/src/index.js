@@ -1,4 +1,4 @@
-export * from './host.js'
+﻿export * from './host.js'
 export * from './prompt.js'
 // 缓存层：派生数据的加速（课程树 / 教案存在性 / 提交版本清单）。
 // 单一事实来源仍是磁盘原始文件，缓存条目按来源 mtime+size 失效。
@@ -49,3 +49,7 @@ export * from './resources.js'
 // 沙箱不给管道，带 encoding 的 spawnSync 一律 EPERM，而且**不抛异常** ——
 // 表现为「退出码 null + 没有输出」，看起来像 git 自己没说话。详见 run.js 顶部注释。
 export * from './run.js'
+// 教师端本地配置文件（明文 txt：github_token / model_api_key / workspace / course_dir / tag /
+// public_repo / private_repo）。老师的要求：这些直接读，不要来回填。
+// 只在本机生效；对外只暴露 localConfigView()（一个密钥字段都没有）。
+export * from './localcfg.js'

@@ -548,7 +548,15 @@ export async function apply(ctx) {
       const owner = oneLine(input.owner)
       const branch = oneLine(input.branch) || 'main'
       const message = oneLine(input.message)
-      const token = String(input.token === undefined || input.token === null ? '' : input.token).trim()
+      // Token 来源（老师的要求：txt 里写了就直接读，不要每次粘贴）：
+      //   · 表单里填了 → 用表单的（显式优先，且它只在内存里过一趟）；
+      //   · 表单空着且调用方声明 `useConfigToken` → 用 `~/.dsh/course-teacher.txt` 里的
+      //     `github_token`。声明是**必须**的：不接受「悄悄读配置」—— 那种行为会让
+      //     「没填 token」与「填了」在返回里长得一样，出问题无法判断用的是哪个。
+      const cfg = core.localConfig()
+      const token = (input.useConfigToken && !oneLine(input.token))
+        ? oneLine(cfg.githubToken)
+        : String(input.token === undefined || input.token === null ? '' : input.token).trim()
       const fsMod = await import('node:fs')
       const pathMod = await import('node:path')
 
@@ -858,6 +866,9 @@ export async function apply(ctx) {
         publicDir: PUBLIC_REPO_REL,
         manifestPath: PUBLISH_MANIFEST_REL,
         resolved: { owner, name, privateName, branch },
+        // 本地配置文件里有没有凭据/课程位置/tag（**只报布尔与人话值，不报 token**）：
+        // 界面据此把「Token」输入框变成「可留空，已从配置读取」。
+        localConfig: core.localConfigView(),
         // 没有 Token 时那两条命令（照抄即可）。带 token 的那条只在 repo.init 里现拼 ——
         // 这个动作会**切换页面就被调用**，它的返回会被界面长期持有，token 不该进这里。
         manual: manualSteps(owner, name, { privateName }),
@@ -1116,7 +1127,15 @@ export async function apply(ctx) {
       const input = args && typeof args === 'object' ? args : {}
       const fsMod = await import('node:fs')
       const nodePath = await import('node:path')
-      const token = String(input.token === undefined || input.token === null ? '' : input.token).trim()
+      // Token 来源（老师的要求：txt 里写了就直接读，不要每次粘贴）：
+      //   · 表单里填了 → 用表单的（显式优先，且它只在内存里过一趟）；
+      //   · 表单空着且调用方声明 `useConfigToken` → 用 `~/.dsh/course-teacher.txt` 里的
+      //     `github_token`。声明是**必须**的：不接受「悄悄读配置」—— 那种行为会让
+      //     「没填 token」与「填了」在返回里长得一样，出问题无法判断用的是哪个。
+      const cfg = core.localConfig()
+      const token = (input.useConfigToken && !oneLine(input.token))
+        ? oneLine(cfg.githubToken)
+        : String(input.token === undefined || input.token === null ? '' : input.token).trim()
       const info = core.info()
       const course = info.course || {}
       const owner = oneLine(input.owner)
@@ -1450,7 +1469,15 @@ export async function apply(ctx) {
       const fsMod = await import('node:fs')
       const owner = oneLine(input.owner)
       const nameTyped = oneLine(input.name)
-      const token = String(input.token === undefined || input.token === null ? '' : input.token).trim()
+      // Token 来源（老师的要求：txt 里写了就直接读，不要每次粘贴）：
+      //   · 表单里填了 → 用表单的（显式优先，且它只在内存里过一趟）；
+      //   · 表单空着且调用方声明 `useConfigToken` → 用 `~/.dsh/course-teacher.txt` 里的
+      //     `github_token`。声明是**必须**的：不接受「悄悄读配置」—— 那种行为会让
+      //     「没填 token」与「填了」在返回里长得一样，出问题无法判断用的是哪个。
+      const cfg = core.localConfig()
+      const token = (input.useConfigToken && !oneLine(input.token))
+        ? oneLine(cfg.githubToken)
+        : String(input.token === undefined || input.token === null ? '' : input.token).trim()
       const description = oneLine(input.description).slice(0, 300)
       const info = core.info()
       const course = info.course || {}

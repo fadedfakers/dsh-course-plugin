@@ -331,6 +331,25 @@ window.__ModuleLoader__.load({
       const patch = (o) => set({ repoForm: Object.assign({}, f, o) })
       const init = st.repoInit
       const manual = (st.repoStatus && st.repoStatus.manual) || ''
+      const cfg = (st.repoStatus && st.repoStatus.localConfig) || null
+      // 配置里有 token 时，这一栏可以留空（下面 Token 那行的提示据此变）
+      const cfgToken = !!(cfg && cfg.hasGithubToken)
+      // 本地配置文件那一行：只报「有什么」，**不显示任何密钥**（宿主给的也是布尔量）。
+      const cfgLine = (() => {
+        if (!cfg) return null
+        if (!cfg.found) {
+          return h('div', { className: 'k57' }, '本地配置：没找到 —— 想免去每次粘贴 Token，'
+            + '在 ' + (cfg.tried && cfg.tried[0] ? cfg.tried[0] : '~/.dsh/course-teacher.txt')
+            + ' 写一行 github_token=… 即可。')
+        }
+        const has = []
+        if (cfg.hasGithubToken) has.push('github_token')
+        if (cfg.hasModelApiKey) has.push('model_api_key')
+        if (cfg.workspace || cfg.courseDir) has.push('课程位置')
+        if (cfg.tag) has.push('tag ' + cfg.tag)
+        if (cfg.publicRepo) has.push('公开仓 ' + cfg.publicRepo)
+        return h('div', { className: 'k57' }, '本地配置：' + cfg.path + '（' + (has.join(' · ') || '空') + '）')
+      })()
       return h('div', { className: 'kcb' },
         h('div', { className: 'k64' }, '② 建仓（先在这台机器上把仓准备好）'),
         h('div', { className: 'kd1' }, '点下面的按钮，插件会在这台机器上把公开仓工作区变成 git 仓库、'
@@ -357,7 +376,9 @@ window.__ModuleLoader__.load({
             value: f.token || '', placeholder: 'ghp_…（可以留空）',
             onChange: (e) => patch({ token: e.target.value }),
           }),
-          h('span', { className: 'k57' }, 'Token 只存在这台机器上，不进仓库、不下发学生。')),
+          h('span', { className: 'k57' }, cfgToken
+            ? '已从本地配置文件读到 github_token —— 这里可以留空。'
+            : 'Token 只存在这台机器上，不进仓库、不下发学生。')),
         h('div', { className: 'kce' },
           h('span', { className: 'k57' }, '仓库简介'),
           h('input', {
@@ -377,6 +398,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'kca' },
           h('button', { className: 'k42 k11', disabled: st.busy, onClick: () => onInit() },
             st.busy ? '处理中…' : '在本机把仓库准备好')),
+        cfgLine,
         init && init.hint ? h('div', { className: 'k57' }, init.hint) : null,
         // 刚才做了什么：命令原文 + 输出一起摊开。老师看得见，也学得到 ——
         // 「点了按钮，然后就好了」这种黑箱在出问题时最难排查。
@@ -414,7 +436,11 @@ window.__ModuleLoader__.load({
       const init = st.repoInit
       const rs = st.repoStatus
       const form = st.repoForm || {}
-      const hasTokenNow = !!(String(form.token || '').trim())
+      // Token 有三个来源，判据要合起来看：
+      //   ① 表单里填了（内存里过一趟）；② 本地配置文件里有 github_token（txt 直接读）；
+      //   ③ 都没有 → 只能走「照抄命令自己推」那条路。
+      const cfgToken = !!(rs && rs.localConfig && rs.localConfig.hasGithubToken)
+      const hasTokenNow = !!(String(form.token || '').trim()) || cfgToken
       const prog = st.pushProgress
       const pr = st.pushResult
       // 推送进行中：有 job 且进度还没 done。用它禁用按钮，避免连点两下发两次推送
@@ -650,6 +676,11 @@ window.__ModuleLoader__.load({
       const ws = vi.workspace || null
       const vd = vi.verdict || null
       const cmd = (pub && pub.cloneCommand) || ''
+      // 本地配置里钉的 tag（只在**它真的存在**时才说 —— 说了却不存在的 tag，
+      // 学生照命令克隆会直接失败，比不提示更糟）
+      const cfgTag = (st.repoStatus && st.repoStatus.localConfig && st.repoStatus.localConfig.tag) || ''
+      const cfgTagShown = cfgTag && (st.versionInfo && st.versionInfo.public && st.versionInfo.public.tag)
+        ? cfgTag : ''
       const vColor = !vd ? 'var(--dsw-alias-bg-layer-1)'
         : (vd.level === 'ok' ? 'var(--dsw-alias-state-success-primary)'
           : (vd.level === 'warn' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-bg-layer-1)'))
@@ -682,9 +713,11 @@ window.__ModuleLoader__.load({
               h('button', { className: 'k42', disabled: st.busy, onClick: () => onLoadVersion(true) }, '重新读一次'),
               copied && copied !== cmd ? h('span', { className: 'k57' }, copied) : null),
             (pub && pub.tag)
-              ? h('div', { className: 'k57' }, '这条命令钉在 tag ' + pub.tag + ' 上 —— 学生什么时候克隆都拿到同一份（版本可复现）。')
+              ? h('div', { className: 'k57' }, '这条命令钉在 tag ' + pub.tag + ' 上 —— 学生什么时候克隆都拿到同一份（版本可复现）。'
+                + (cfgTagShown && cfgTagShown !== pub.tag ? ('　（本地配置里写的是 ' + cfgTagShown + '，与这条不一致，命令以本地 tag 为准）') : ''))
               : h('div', { className: 'k57' }, '还没有 tag：命令落在分支上，学生克隆到的是**当时的**最新提交。'
-                + '要给学生一个不会变的版本，就给公开仓打一个 tag（例如 v0.1.0）再发布。'))
+                + (cfgTag ? ('　（本地配置里写的是 ' + cfgTag + '，但本机仓库里没有这个 tag —— 先在公开仓工作区打一次 tag 再发。）')
+                  : '要给学生一个不会变的版本，就给公开仓打一个 tag（例如 v1.0.0）再发布。')))
           : h('div', { className: 'k57' }, '还没有能发给学生的命令 —— 公开仓要么还没在本机准备好，要么还没连到 GitHub（见上面②建仓卡）。'))
     }
 
@@ -2803,6 +2836,7 @@ window.__ModuleLoader__.load({
         set({ busy: true, error: '', notice: '' })
         try {
           const r = await api('repo.bulkInit', {
+            useConfigToken: true,
             owner: f.owner, prefix: f.prefix, token: f.token,
             invite: true,
           })
@@ -2900,7 +2934,8 @@ window.__ModuleLoader__.load({
         if (!owner) { set({ error: '先在上面填 owner（② 建仓卡里）—— 推送要知道往谁的仓里推' }); return null }
         set({ busy: true, error: '', pushResult: null, pushProgress: null })
         try {
-          const r = await api('repo.push', { owner, name, token, branch: 'main' })
+          // useConfigToken：表单空着时用 ~/.dsh/course-teacher.txt 里的 github_token
+          const r = await api('repo.push', { owner, name, token, branch: 'main', useConfigToken: true })
           if (!r.ok) {
             set({ busy: false, pushResult: r, error: r.needToken ? '' : (r.error || '推送没有开始') })
             return r
@@ -3002,6 +3037,7 @@ window.__ModuleLoader__.load({
         set({ busy: true, error: '', notice: '' })
         try {
           const r = await api('repo.init', {
+            useConfigToken: true,
             owner: f.owner, name: f.name, token: f.token, description: f.description,
           })
           set({ busy: false, repoInit: r, notice: (r && r.note) || '本机已经准备好了（没有替你推送）' })
