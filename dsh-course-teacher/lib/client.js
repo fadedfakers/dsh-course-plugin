@@ -1042,7 +1042,10 @@ window.__ModuleLoader__.load({
       const rs = st.repoStatus
       const pub = (rs && rs.publicRepo) || {}
       const v = st.versionInfo || {}
-      const prepSum = !rs ? '' : (pub.hasRepo ? ('仓已就绪 · ' + (pub.remoteName || '还没连远端')) : '还没建仓')
+      // ⚠️ 用 `remote` / `remoteAny` —— readRepoState **没有** `remoteName` 这个字段。
+      //    第一版用的是 remoteName 这个**不存在**的字段，于是"已连到 GitHub"的仓
+      //    在这一段的摘要里永远写「还没连远端」，与下面 ① 卡自相矛盾（老师截图里就是这句）。
+      const prepSum = !rs ? '' : (pub.hasRepo ? ('仓已就绪 · ' + (pub.remote || pub.remoteAny || '还没连远端')) : '还没建仓')
       const pubSum = !rs ? '' : ((rs.publicFileCount || 0) > 0
         ? ((rs.publicFileCount) + ' 个文件已写进 public/')
         : 'public/ 还是空的 —— 先点「发布」')
@@ -3071,6 +3074,8 @@ window.__ModuleLoader__.load({
             }
             set({ pushProgress: s })
             if (s.done) {
+              // 推送成功后同样刷一次顶栏：远端刚被写过，胶囊应显示"已连到 <owner/name>"
+              try { await loadCourseInfo() } catch (e) { /* 忽略 */ }
               set({
                 busy: false, pushResult: s,
                 notice: s.error ? ('推送失败：' + s.error)
@@ -3196,6 +3201,9 @@ window.__ModuleLoader__.load({
           // 立刻重读状态：磁盘上到底变成了什么样，由**重新读一遍**说了算，
           // 不能拿刚才那几条命令的返回值当结论。
           await loadRepo()
+          // 顶栏那颗「公开仓」胶囊也该跟着变（它读的是 course.list）——
+          // 不刷的话，刚建/刚连上的仓在顶栏还写着「还没建」，与下面 ① 卡自相矛盾。
+          try { await loadCourseInfo() } catch (e) { /* 顶栏刷新失败不影响建仓本身 */ }
         } catch (err) {
           set({ busy: false, error: '建仓失败：' + ((err && err.message) || String(err)) })
         }
@@ -3311,7 +3319,17 @@ window.__ModuleLoader__.load({
         try {
           const r = await api('course.options', {})
           // 与 course.list 合并：current 用 course.list 那份（它多带 publicRepo）
-          set((prev) => ({ courseInfo: Object.assign({}, prev.courseInfo || {}, r) }))
+          set((prev) => {
+            const base = prev.courseInfo || {}
+            const merged = Object.assign({}, base, r)
+            // ⚠️ 两份 `current` **不是同一个东西**：
+            //    · `course.list` 的 current 带 `publicRepo` / `studentLink`（顶栏靠它显示公开仓）；
+            //    · `course.options` 的 current 来自课程清单，**没有**这两个字段。
+            // 直接 Object.assign 会把好的那份覆盖成差的 —— 症状是顶栏明明连着仓却写「公开仓：还没建」。
+            // 所以 current **只认 course.list 那份**，这里不允许覆盖。
+            if (base.current) merged.current = base.current
+            return { courseInfo: merged }
+          })
         } catch (err) { /* 清单读不到就只剩"当前这一门"，不弹红条 */ }
       }, [])
       const onBatch = React.useCallback(async (paths, decision) => {
@@ -3426,12 +3444,26 @@ window.__ModuleLoader__.load({
                   className: 'k42', title: '这是学生 clone 的那个仓。点一下去「归档发布」核对或重建。',
                   onClick: () => set({ view: 'publish' }),
                 }, '公开仓：' + st.courseInfo.current.publicRepo.remote.replace(/^https:\/\/(www\.)?github\.com\//, ''))
-                : h('button', {
-                  className: 'k42', 'data-on': '1',
-                  style: { color: 'var(--dsw-alias-state-warn-primary)' },
-                  title: '还没有公开仓 —— 学生拿不到任何东西。点一下去「归档发布」的②建仓。',
-                  onClick: () => set({ view: 'publish' }),
-                }, '公开仓：还没建')),
+                // 三种状态必须分开说，混成一句「还没建」会把"没读到"误报成"没建"（本轮踩过）：
+                //   读不到（courseInfo 还没回来）→ 读取中；有仓没远端 → 没连远端；真没有 → 还没建。
+                : !st.courseInfo
+                  ? h('button', {
+                    className: 'k42', title: '正在读本机的仓库状态（纯读盘，不联网）。',
+                    onClick: () => set({ view: 'publish' }),
+                  }, '公开仓：读取中…')
+                  : (st.courseInfo.current && st.courseInfo.current.publicRepo && st.courseInfo.current.publicRepo.hasRepo)
+                    ? h('button', {
+                      className: 'k42', 'data-on': '1',
+                      style: { color: 'var(--dsw-alias-state-warn-primary)' },
+                      title: '本机已有公开仓工作区，但还没连远端 —— 学生现在拿不到东西。去「归档发布」②建仓。',
+                      onClick: () => set({ view: 'publish' }),
+                    }, '公开仓：还没连远端')
+                    : h('button', {
+                      className: 'k42', 'data-on': '1',
+                      style: { color: 'var(--dsw-alias-state-warn-primary)' },
+                      title: '还没有公开仓 —— 学生拿不到任何东西。点一下去「归档发布」的②建仓。',
+                      onClick: () => set({ view: 'publish' }),
+                    }, '公开仓：还没建')),
             h('div', { className: 'k41' }, st.info
               ? ('提问 ' + (c.items || 0) + ' 条 · 学生 ' + (c.students || 0) + ' 人'
                 + (c.named !== undefined ? ('（有姓名 ' + c.named + '）') : '')
