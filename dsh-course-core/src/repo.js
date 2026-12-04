@@ -22,6 +22,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 
 /**
  * 课程码 → 仓库名。
@@ -326,5 +327,322 @@ export function createRepoBody(name, opts) {
     has_issues: false,
     has_wiki: false,
     has_projects: false,
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  「一键推送」：把公开仓工作区推上 GitHub —— 走 REST，不走 git push
+//
+//  为什么必须是 REST（三条都不是偏好）：
+//    · 插件跑在 DSH 进程里，而 git 的传输栈要起 MSYS sh.exe，沙箱直接拒
+//      （四之三十七实测 `couldn't create signal pipe`）—— 老师点「推送」只会等到超时；
+//    · 老师的 token 只经「表单 → 这一次请求」过河，不落盘、不进日志、不进返回值
+//      （与 repo.init 同一条口径）；
+//    · 每建一个 blob 都验「远端 SHA == 本地算的 git blob SHA」，不一致立刻中止，
+//      绝不留下半成品仓库 —— 这与 tools/exchange-repo.mjs 是同一套算法（那边实战过）。
+//
+//  分批（batchBytes）为什么是必需的：实测**同一 keep-alive 连接累计写出约 17 MB 后
+//  会被中间层掐断**（`UND_ERR_SOCKET: other side closed`），单次请求却都很小。
+//  所以按累计字节切批，**每批一个 commit**（老师看到的是「分 N 批推上去了」）——
+//  单批远小于那个量，断了也只是这一批重来，不会把整个仓搞成半成品。
+// ═══════════════════════════════════════════════════════════════════════
+
+/** 按扩展名判断是不是文本。拿不准就当二进制（原样比、原样传）——理由见下面 canonicalBytes */
+const PUSH_TEXT_EXT = new Set([
+  '.md', '.markdown', '.txt', '.json', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
+  '.css', '.html', '.htm', '.yml', '.yaml', '.ps1', '.sh', '.bat', '.cmd',
+  '.py', '.toml', '.ini', '.cfg', '.csv', '.svg', '.xml',
+])
+const PUSH_TEXT_BASENAMES = new Set([
+  'license', 'licence', 'copying', 'notice', 'authors', 'contributors',
+  'readme', 'changelog', 'makefile', 'dockerfile', 'procfile', '.gitignore', '.gitattributes',
+])
+
+export function isTextFile(rel) {
+  const base = path.basename(String(rel || '')).toLowerCase()
+  if (PUSH_TEXT_BASENAMES.has(base)) return true
+  return PUSH_TEXT_EXT.has(path.extname(base))
+}
+
+/**
+ * CRLF → LF，**只对文本文件**。
+ *
+ * ⚠️ 上一版对二进制也归一化，于是 `.webp` 里的 `0D 0A` 字节对被删掉 → 哈希变了 →
+ *    70 张课件图被误报成「需要更新」；更糟的是真拿它建 blob 会把**损坏的图片**推上去
+ *    （四之九那次真事故）。所以这里按扩展名白名单判断，拿不准当二进制。
+ * ⚠️ 不剥 BOM：BOM 是 `.ps1` 的命门（PowerShell 5.1 读无 BOM 的 .ps1 会按 GBK 解码）。
+ */
+export function canonicalBytes(rel, buf) {
+  if (!isTextFile(rel)) return buf
+  const out = Buffer.allocUnsafe(buf.length)
+  let n = 0
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) continue
+    out[n] = buf[i]
+    n += 1
+  }
+  return out.subarray(0, n)
+}
+
+/** git 的 blob 指纹：sha1("blob <len>\\0" + content)。与远端返回的 SHA 同构，可逐文件验。 */
+export function gitBlobSha(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || '')
+  return crypto.createHash('sha1')
+    .update(Buffer.concat([Buffer.from('blob ' + b.length + '\u0000', 'utf8'), b]))
+    .digest('hex')
+}
+
+/** 读一个目录下**该推送**的文件（跳过 .git；与 git 的「提交该提交的」口径一致）。 */
+export function collectRepoFiles(dirAbs) {
+  const out = []
+  const walk = (dir, rel) => {
+    let entries = []
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch (e) { return }
+    for (const e of entries) {
+      if (e.name === '.git') continue
+      const full = path.join(dir, e.name)
+      const r = rel ? rel + '/' + e.name : e.name
+      if (e.isDirectory()) { walk(full, r); continue }
+      let buf = null
+      try { buf = fs.readFileSync(full) } catch (e) { continue }
+      const canon = canonicalBytes(r, buf)
+      out.push({ rel: r, buf: canon, sha: gitBlobSha(canon), bytes: canon.length })
+    }
+  }
+  walk(dirAbs, '')
+  out.sort((a, b) => a.rel.localeCompare(b.rel))
+  return out
+}
+
+/** 本地 vs 远端（[path → sha] 的 Map）的比较：哪些要写、哪些远端多得要删。 */
+export function planRepoPush(remoteBlobs, files) {
+  const toWrite = []
+  for (const f of files) {
+    if (remoteBlobs.get(f.rel) !== f.sha) toWrite.push(f)
+  }
+  const local = new Set(files.map((f) => f.rel))
+  const toDelete = [...remoteBlobs.keys()].filter((p) => !local.has(p))
+  return { toWrite, toDelete }
+}
+
+/**
+ * 把一批文件推上 GitHub（REST）。
+ *
+ * @param {object} o
+ * @param {string} o.owner, o.repo, o.branch
+ * @param {string} o.token           只在内存里用；绝不进返回值/日志
+ * @param {string} o.dirAbs          本地目录（公开仓工作区）
+ * @param {string} o.message         提交信息
+ * @param {string} [o.apiBase]       测试用（默认真 GitHub）
+ * @param {Function} [o.fetchImpl]   测试用
+ * @param {Function} [o.onProgress]  (info) —— info 里**不含 token**，只含计数与阶段
+ * @param {number} [o.batchBytes]    每批累计字节上限（默认 8MB，见上面「分批为什么必需」）
+ * @param {number} [o.concurrency]   单批内并发上传数（默认 6）
+ * @param {number} [o.timeoutMs]     单请求超时（默认 90s）
+ * @param {number} [o.retries]       单请求重试次数（默认 2；网络抖动重试是有用的）
+ */
+export async function pushRepoToGitHub(o) {
+  const opt = o || {}
+  const owner = String(opt.owner || '').trim()
+  const repo = String(opt.repo || '').trim()
+  const branch = String(opt.branch || 'main').trim() || 'main'
+  const token = String(opt.token || '').trim()
+  const dirAbs = path.resolve(String(opt.dirAbs || ''))
+  const message = String(opt.message || '').trim() || 'update'
+  const apiBase = String(opt.apiBase || 'https://api.github.com').replace(/\/+$/, '')
+  const fetchImpl = opt.fetchImpl || (typeof fetch === 'function' ? fetch : null)
+  const onProgress = typeof opt.onProgress === 'function' ? opt.onProgress : () => {}
+  const batchBytes = Number(opt.batchBytes) > 0 ? Number(opt.batchBytes) : 8 * 1024 * 1024
+  const concurrency = Math.max(1, Math.min(12, Number(opt.concurrency) || 6))
+  const timeoutMs = Number(opt.timeoutMs) > 0 ? Number(opt.timeoutMs) : 90000
+  const retries = opt.retries === undefined ? 2 : Math.max(0, Number(opt.retries) || 0)
+
+  if (!owner || !repo) return { ok: false, error: '缺少 owner 或仓名' }
+  if (!token) return { ok: false, error: '没有 token —— 推送要用你的 GitHub 凭据；不填 token 时请按手动步骤自己推' }
+  if (!fetchImpl) return { ok: false, error: '当前环境没有 fetch（无法走 REST 推送）' }
+  if (!fs.existsSync(dirAbs)) return { ok: false, error: '找不到要推送的目录：' + dirAbs }
+
+  /** 错误消息里必须抹掉 token（它可能在 GitHub 的回显里出现） */
+  const mask = (s) => {
+    let t = String(s == null ? '' : s)
+    if (token) t = t.split(token).join('***')
+    return t.replace(/gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}/g, '***')
+  }
+
+  /**
+   * 一次 GitHub API 调用。
+   * 超时用 AbortController —— 没有超时的 fetch 在「代理吞包」时会一直挂着，
+   * 而界面上只有一个转圈，老师没有任何办法判断它是慢还是死了。
+   */
+  async function api(method, p, body) {
+    let lastErr = null
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), timeoutMs)
+      try {
+        const res = await fetchImpl(apiBase + p, {
+          method,
+          headers: Object.assign({
+            Authorization: 'Bearer ' + token,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'dsh-course-teacher',
+          }, body ? { 'Content-Type': 'application/json' } : {}),
+          body: body ? JSON.stringify(body) : undefined,
+          signal: ac.signal,
+        })
+        const text = await res.text()
+        clearTimeout(timer)
+        let json = null
+        try { json = text ? JSON.parse(text) : null } catch (e) { json = null }
+        if (res.ok) return json
+        // 4xx 是**确定的答案**（token 不对、仓不存在、权限不够），重试没有意义
+        if (res.status >= 400 && res.status < 500) {
+          const why = json && json.message ? json.message : String(text || '').slice(0, 200)
+          return { __error: true, status: res.status, message: mask(why) }
+        }
+        lastErr = new Error('HTTP ' + res.status + ' ' + mask(String(text || '').slice(0, 160)))
+      } catch (e) {
+        clearTimeout(timer)
+        const msg = String((e && e.message) || e || '')
+        lastErr = new Error(/abort/i.test(msg) ? ('请求超时（' + timeoutMs + 'ms）') : mask(msg))
+      }
+      if (attempt < retries) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)))
+    }
+    throw lastErr || new Error('请求失败')
+  }
+
+  const files = collectRepoFiles(dirAbs)
+  if (!files.length) return { ok: false, error: '这个目录里没有可推送的文件（' + dirAbs + '）' }
+  const totalBytes = files.reduce((s, f) => s + f.bytes, 0)
+  onProgress({ phase: 'compare', done: 0, total: files.length, bytes: 0, totalBytes })
+
+  // ── 远端现状：ref → commit → tree。空仓（没推过任何提交）也要能推。────────
+  let baseSha = null
+  let baseTreeSha = null
+  const remoteBlobs = new Map()
+  const refRes = await api('GET', '/repos/' + owner + '/' + repo + '/git/ref/heads/' + branch)
+  if (refRes && refRes.__error) {
+    if (refRes.status !== 404) return { ok: false, error: '读不到远端分支（' + refRes.status + '）：' + refRes.message }
+    onProgress({ phase: 'empty-repo', done: 0, total: files.length, bytes: 0, totalBytes })
+  } else if (refRes && refRes.object && refRes.object.sha) {
+    baseSha = refRes.object.sha
+    const commit = await api('GET', '/repos/' + owner + '/' + repo + '/git/commits/' + baseSha)
+    if (commit && commit.__error) return { ok: false, error: '读不到远端提交：' + commit.message }
+    baseTreeSha = commit.tree.sha
+    const tree = await api('GET', '/repos/' + owner + '/' + repo + '/git/trees/' + baseTreeSha + '?recursive=1')
+    if (tree && tree.__error) return { ok: false, error: '读不到远端文件树：' + tree.message }
+    for (const it of (tree && tree.tree) || []) if (it.type === 'blob') remoteBlobs.set(it.path, it.sha)
+  }
+
+  const plan = planRepoPush(remoteBlobs, files)
+  onProgress({
+    phase: 'plan', done: 0, total: files.length, bytes: 0, totalBytes,
+    toWrite: plan.toWrite.length, toDelete: plan.toDelete.length,
+  })
+  if (!plan.toWrite.length && !plan.toDelete.length) {
+    return {
+      ok: true, unchanged: true, pushed: 0, deleted: 0, batches: 0, commits: [],
+      head: baseSha, note: '远端已经是最新的，没有需要推的内容。',
+    }
+  }
+
+  // ── 分批：按累计字节切（删除项只在最后一批带）────────────────────────────
+  const batches = []
+  let cur = []; let curBytes = 0
+  for (const f of plan.toWrite) {
+    if (curBytes + f.bytes > batchBytes && cur.length) { batches.push(cur); cur = []; curBytes = 0 }
+    cur.push(f); curBytes += f.bytes
+  }
+  if (cur.length) batches.push(cur)
+
+  const commits = []
+  let done = 0
+  let uploadedBytes = 0
+  let treeSha = baseTreeSha
+  let commitSha = baseSha
+  const firstPush = !baseSha
+
+  for (let bi = 0; bi < batches.length || (bi === 0 && !batches.length && plan.toDelete.length); bi += 1) {
+    const batch = batches[bi] || []
+    const isLast = bi === batches.length - 1
+    const entries = []
+
+    // 并发上传这一批的 blob。每个都验「远端 SHA == 本地 SHA」——
+    // 不一致就中止：半成品仓库比没推更糟（老师会以为已发布）。
+    let cursor = 0
+    const workers = []
+    for (let w = 0; w < Math.min(concurrency, Math.max(1, batch.length)); w += 1) {
+      workers.push((async () => {
+        for (;;) {
+          const idx = cursor
+          cursor += 1
+          if (idx >= batch.length) return
+          const f = batch[idx]
+          const created = await api('POST', '/repos/' + owner + '/' + repo + '/git/blobs', {
+            content: f.buf.toString('base64'), encoding: 'base64',
+          })
+          if (created && created.__error) {
+            throw new Error('上传 ' + f.rel + ' 失败：' + created.status + ' ' + created.message)
+          }
+          const sha = created && created.sha
+          if (sha !== f.sha) {
+            // 自己算的 SHA 与 GitHub 的 SHA 不同 —— 只可能是行尾/编码处理出了偏差。
+            // 这时推上去的 blob 与本地不一致，必须中止（不许"看起来像成功"）。
+            throw new Error('指纹不一致（' + f.rel + '）：本地 ' + f.sha.slice(0, 10) + ' vs 远端 ' + String(sha || '').slice(0, 10))
+          }
+          entries.push({ path: f.rel, mode: '100644', type: 'blob', sha })
+          done += 1
+          uploadedBytes += f.bytes
+          onProgress({
+            phase: 'upload', done, total: plan.toWrite.length,
+            bytes: uploadedBytes, totalBytes, batch: bi + 1, batches: batches.length,
+          })
+        }
+      })())
+    }
+    await Promise.all(workers)
+
+    if (isLast) for (const p of plan.toDelete) entries.push({ path: p, mode: '100644', type: 'blob', sha: null })
+    if (entries.length) {
+      onProgress({ phase: 'commit', done, total: plan.toWrite.length, bytes: uploadedBytes, totalBytes, batch: bi + 1, batches: batches.length })
+      const treeBody = firstPush && bi === 0 ? { tree: entries } : { base_tree: treeSha, tree: entries }
+      const tree = await api('POST', '/repos/' + owner + '/' + repo + '/git/trees', treeBody)
+      if (tree && tree.__error) return { ok: false, error: '建文件树失败：' + tree.message }
+      treeSha = tree.sha
+      const author = { name: 'course-teacher', email: 'teacher@localhost', date: new Date().toISOString() }
+      const commit = await api('POST', '/repos/' + owner + '/' + repo + '/git/commits', {
+        message: batches.length > 1 ? (message + '（第 ' + (bi + 1) + '/' + batches.length + ' 批）') : message,
+        tree: treeSha,
+        parents: commitSha ? [commitSha] : [],
+        author, committer: author,
+      })
+      if (commit && commit.__error) return { ok: false, error: '建提交失败：' + commit.message }
+      commitSha = commit.sha
+      commits.push(commitSha)
+      // 空仓首次：ref 还不存在，用 POST 建；之后一律 PATCH（force:false，绝不强推）
+      if (!baseSha && bi === 0) {
+        const mkRef = await api('POST', '/repos/' + owner + '/' + repo + '/git/refs', {
+          ref: 'refs/heads/' + branch, sha: commitSha,
+        })
+        if (mkRef && mkRef.__error) return { ok: false, error: '创建分支失败：' + mkRef.message }
+      } else {
+        const patched = await api('PATCH', '/repos/' + owner + '/' + repo + '/git/refs/heads/' + branch, { sha: commitSha, force: false })
+        if (patched && patched.__error) return { ok: false, error: '更新分支失败：' + patched.message }
+      }
+    }
+  }
+
+  onProgress({ phase: 'done', done: plan.toWrite.length, total: plan.toWrite.length, bytes: uploadedBytes, totalBytes, head: commitSha })
+  return {
+    ok: true,
+    pushed: plan.toWrite.length,
+    deleted: plan.toDelete.length,
+    batches: batches.length,
+    commits,
+    head: commitSha,
+    note: batches.length > 1
+      ? ('已分 ' + batches.length + ' 批推上去（同一条连接累计太大时中间层会断，所以分批）')
+      : '已推上去。',
   }
 }

@@ -45,6 +45,12 @@ const WORKSPACE = nodePath.resolve(process.argv[2] || nodePath.resolve(HERE, '..
 const PACKS = process.argv[3] || nodePath.join(WORKSPACE, '课程中心', 'course-plugin')
 
 process.env.CIP_WORKSPACE = WORKSPACE
+// ⚠️ 同时把 CIP_COURSE_DIR 钉到「根即课程」：真实工作区根下现在有 课程/CS2026/
+//    （换领域试跑的 CV 课），而共享式布局解析链在根下发现 课程/ 时会优先挑课程
+//    子目录（四之三十四的语义）。不钉的话这一页验的是 CV 课 —— 而 CV 还没有
+//    自己的公开仓，状态卡会显示「没有公开仓」，一连串断言红得毫无意义。
+//    这一页要验的是**深度学习课（根目录即课程）**的发布页，所以显式指定。
+process.env.CIP_COURSE_DIR = WORKSPACE
 
 let pass = 0, fail = 0
 const ck = (name, cond, extra) => {
@@ -434,7 +440,131 @@ ck('【不许回退】repo.status 的返回里没有混进版本信息（它必�
   && rs.versionSummary === undefined,
   Object.keys(rs).filter((k) => /version/i.test(k)).join(',') || '干净')
 
-// ── 7 收尾 ──
+// ══════════════════════════════════════════════════════════════════════════
+// 9. 问题池同步卡（两台教师机之间）—— 真机、真仓库、只读
+// ══════════════════════════════════════════════════════════════════════════
+//
+// 为什么单独一节：老师实测出来的那条是这个 ——
+//   「在我同事电脑上能跑，但问题池被收集到了本地，学生端的提问只能在本地的教师端
+//     看到，无法在我这边看到，这是不正常的」
+// 这一块就是它的答案：管道（私有仓）早就接好了，缺的是**入口**。
+// 而入口一旦给错，代价是**老师的数据**：
+//   · 命令里 `git add` 列了一个这台机器上不存在的路径 → git 报 fatal、整个 add 失败
+//     → 老师看到的是「第一步就红了」，真实原因只是「那个文件他还没有」；
+//   · 命令退化成 `git add -A` → 把工作区里一百多个**源码/构建产物**改动一起提交。
+//     这条最危险：命令看起来完全正常，跑完也没报错，只是把老师的仓库搞乱了。
+// 所以这两条必须是断言，不是注释。
+console.log('\n=== 9. 问题池同步卡：命令能不能照抄、会不会把仓库搞乱 ===')
+
+// 先取一份「调用前」的现场。这一节要证明自己**只读** ——
+// 而「只读」不能靠注释声明，得靠前后对比：HEAD 与工作区状态必须一字不差。
+// ⚠️ 用 runCaptured 而不是 spawnSync({encoding})：DSH 沙箱不给管道，
+//    后者一律 EPERM 且**不抛异常**（返回 status:null、stdout:''），
+//    表现是「这台机器没装 git」—— 又是那种"长得像产品坏了"的假象。
+const { runCaptured } = await import(
+  pathToFileURL(nodePath.join(PACKS, 'dsh-course-core', 'src', 'run.js')).href)
+const gitBin = nodeFs.existsSync('D:\\Git\\cmd\\git.exe') ? 'D:\\Git\\cmd\\git.exe' : 'git'
+const gitRead = (args) => {
+  const r = runCaptured(gitBin, ['--no-optional-locks', '-C', WORKSPACE].concat(args),
+    { timeout: 60000, hintDir: WORKSPACE })
+  return { ok: r.status === 0, out: String(r.stdout || '').trim() }
+}
+const beforeHead = gitRead(['rev-parse', 'HEAD'])
+const beforeStatus = gitRead(['status', '--porcelain=v1'])
+if (beforeHead.ok) {
+  ck('（前置）真工作区是一个 git 仓库，下面才测得到东西', true, beforeHead.out.slice(0, 12))
+} else {
+  console.log('  · 真工作区不是 git 仓库（一台只装了学生端的机器就是这样）—— '
+    + '下面转为验「没接上时那一块说什么」，这也是真实场景。')
+}
+
+const sy = await api('repo.syncStatus')
+ck('repo.syncStatus 返回 200（动作真的注册上了，不是「未知动作」）', sy.status === 200, 'HTTP ' + sy.status)
+const sj = sy.json || {}
+const syBlob = JSON.stringify(sj)
+
+if (sy.status === 200) {
+  ck('形状齐：hasRepo / status / text / note 都在',
+    typeof sj.hasRepo === 'boolean' && typeof sj.status === 'string'
+    && typeof sj.text === 'string' && typeof sj.note === 'string',
+    JSON.stringify({ hasRepo: sj.hasRepo, status: sj.status }))
+  ck('status 是那四种之一（不许冒出界面没写过的值）',
+    ['in-sync', 'pending', 'no-repo', 'no-remote'].indexOf(sj.status) >= 0, sj.status)
+  ck('那句人话不是空的（这一块的全部价值就在这句话上）',
+    sj.text.trim().length >= 10, sj.text)
+  ck('【硬要求】返回值里没有 token / 凭据 URL',
+    !/gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}/.test(syBlob)
+    && !/\/\/[^/\s@:]+:[^/\s@]+@/.test(syBlob))
+  // 这一节查的是**给老师的命令**，所以要逐字看 pushCmd / pullCmd
+  ck('命令用绝对路径 cd 开头（老师从别处的终端也照抄得了）',
+    !sj.pushCmd || /^cd "/.test(sj.pushCmd), (sj.pushCmd || '').split('\n')[0] || '（没有 push 命令）')
+  ck('拉取命令同样 cd 到工作区',
+    !sj.pullCmd || /^cd "/.test(sj.pullCmd), (sj.pullCmd || '').split('\n')[0] || '（没有 pull 命令）')
+
+  if (sj.pushCmd) {
+    const addLine = (sj.pushCmd.split('\n').find((l) => /^git add /.test(l)) || '')
+    const listed = addLine.replace(/^git add\s+/, '').trim().split(/\s+/).filter(Boolean)
+    // ⚠️ 这一条就是「pathspec 不存在 → 整个 add 失败」的守门人。
+    //    它**会**红：把 学生名册.json 写死回去，而真工作区里没有这个文件时立刻红。
+    const missing = listed.filter((p) => !nodeFs.existsSync(nodePath.join(WORKSPACE, p)))
+    ck('【核心】git add 列的每个路径都真的存在（否则老师第一步就撞 fatal）',
+      listed.length > 0 && missing.length === 0,
+      listed.length + ' 个：' + listed.join(' ') + (missing.length ? ('　⚠ 这些不存在：' + missing.join(' ')) : ''))
+    // ⚠️ 这一条防的是「静默把仓库搞乱」：-A / . 会把工作区里所有改动一起提交。
+    //    这台机器上源码改动很多（改了插件本身），所以它一出现就是真的会出事。
+    ck('【核心】不许出现 git add -A / git add .（会把源码改动一起提交）',
+      listed.indexOf('-A') < 0 && listed.indexOf('.') < 0 && listed.indexOf('--all') < 0, addLine)
+    ck('  并且命令里确实有 commit 与 push（不是半截命令）',
+      /^git commit -m /m.test(sj.pushCmd) && /^git push$/m.test(sj.pushCmd))
+  } else {
+    ck('【核心】没有课程数据时**不给** push 命令（而不是退化成 git add -A）',
+      (sj.pushCmd === '' || sj.pushCmd === undefined) && !/git add -A/.test(syBlob),
+      'pushCmd=' + JSON.stringify(sj.pushCmd))
+    ck('  同时如实说明了「这台机器上还没有课程数据」', sj.note.indexOf('课程数据') >= 0, sj.note)
+  }
+
+  if (sj.hasRepo && sj.remote) {
+    // 过滤器那一节的守门人：源码改动**必须**落在 changedOther，不能混进 changedCourse。
+    // 判据落在路径形状上（src/ lib/ tools/ node_modules/ 与非课程后缀），
+    // 而不是数个数 —— 数个数会随机器变，形状不会。
+    const bad = (sj.changedCourse || []).filter((p) => /(^|[\\/])(src|lib|tools|node_modules)[\\/]/.test(p)
+      || /\.(mjs|cjs|ts|tsx|css|map)$/.test(p) || /^\.git/.test(p))
+    ck('【核心】源码/构建产物没被算进「要同步的课程数据」', bad.length === 0,
+      bad.length ? ('混进来了：' + bad.slice(0, 5).join('、')) : ((sj.changedCourse || []).length + ' 个课程数据文件'))
+    ck('  两个数加起来等于 git 报的全部改动（没有凭空丢东西）',
+      (sj.changed || []).length === (sj.changedCourse || []).length + (sj.changedOther || 0),
+      (sj.changed || []).length + ' = ' + (sj.changedCourse || []).length + ' + ' + sj.changedOther)
+    // 一致性的守门人：状态标签不能和它自己那句话打架。
+    // 「已同步」却列着要同步的文件，是界面在骗人 —— 而老师会照着这个标签决定不做任何事。
+    if (sj.status === 'in-sync') {
+      ck('  标签说「已同步」时，确实没有任何东西要推要拉',
+        (sj.changedCourse || []).length === 0 && !sj.ahead && !sj.behind,
+        'changedCourse=' + (sj.changedCourse || []).length + ' ahead=' + sj.ahead + ' behind=' + sj.behind)
+    } else {
+      ck('  标签说「有东西要同步」时，确实有东西（不能空报）',
+        (sj.changedCourse || []).length > 0 || !!sj.ahead || !!sj.behind,
+        'changedCourse=' + (sj.changedCourse || []).length + ' ahead=' + sj.ahead + ' behind=' + sj.behind)
+    }
+    ck('  私有仓地址回传了（老师要能自己核对是哪两个仓在互通）',
+      String(sj.remote).indexOf('github.com') >= 0, String(sj.remote))
+  } else {
+    ck('【核心】工作区没接远端时说得明白，并指出该去哪一步',
+      (sj.status === 'no-remote' || sj.status === 'no-repo')
+      && sj.note.indexOf('建仓') >= 0, sj.status + ' / ' + sj.note)
+  }
+
+  // 「只读」不能靠声明 —— 前后对比。这条会红：一旦有人在这条路上加 git add /
+  // fetch / commit，HEAD 或工作区状态就会变。
+  const afterHead = gitRead(['rev-parse', 'HEAD'])
+  const afterStatus = gitRead(['status', '--porcelain=v1'])
+  ck('【零副作用】调完之后 HEAD 与工作区状态一字不差（这一块纯粹是读）',
+    beforeHead.out === afterHead.out && beforeStatus.out === afterStatus.out,
+    beforeHead.out === afterHead.out ? 'HEAD 未动' : ('HEAD 变了：' + beforeHead.out.slice(0, 8) + ' → ' + afterHead.out.slice(0, 8)))
+} else {
+  ck('宿主半区没注册这个动作时，如实报出来（不许静默）', false, sy.raw.slice(0, 200))
+}
+
+// ── 收尾 ──
 console.log('\n' + '='.repeat(48))
 console.log('通过 ' + pass + ' 项，失败 ' + fail + ' 项')
 process.exitCode = fail ? 1 : 0

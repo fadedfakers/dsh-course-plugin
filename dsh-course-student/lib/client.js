@@ -393,25 +393,35 @@ window.__ModuleLoader__.load({
     }
 
     // ── 公开问答：老师策展后给全班看的那一份 ──
-    function PublicQA({ st, set, onOpen, onSync }) {
+    function PublicQA({ st, set, onOpen, onUpdate }) {
       const idx = st.publicIdx
       if (!idx) return h('div', { className: 'k21' }, '公开问答加载中…')
       const items = idx.items || []
-      const s = st.syncResult
+      const up = st.updateInfo
       return h('div', { className: 'k46' },
         h('div', { className: 'k64' }, '老师公开给全班的问题（' + items.length + ' 条）'),
+        // 自动更新是**已经在跑的**（面板打开时一次 + 每 10 分钟一次），但过去
+        // 界面上一句话都没有 —— 学生看到的内容永远停在打开那一刻，而老师刚公开的
+        // 问题得自己点「从远端拉取更新」才出现。这一行把「其实有自动更新」说出来，
+        // 并给一个手动按钮（怀疑没更新时点一下即可）。
+        h('div', { className: 'kc8' },
+          bdg(up && up.level === 'behind' ? '有新内容可拉' : '自动更新',
+            up && up.level === 'behind' ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-bg-layer-1)'),
+          h('span', { className: 'k57' }, up
+            ? (up.text || (up.pulled ? '已更新' : '已是最新的'))
+            : '正在检查远端更新…'),
+          h('button', { className: 'k42', style: { marginLeft: 'auto' }, disabled: st.busy, onClick: onUpdate },
+            st.busy ? '检查中…' : '立即检查更新')),
+        h('div', { className: 'k57' }, '打开面板时会自动检查一次，使用期间每 10 分钟检查一次；'
+          + '只做快进（ff-only），不会动你自己的提问与作业。'),
         h('div', { className: 'k57' }, '来源：' + idx.source + (idx.generatedAt ? (' · 生成于 ' + String(idx.generatedAt).slice(0, 19)) : '')
           + ' · 其中 ' + (idx.withTeacherAnswer || 0) + ' 条有教师答复'),
         h('div', { className: 'k57' }, '这份清单只含老师审核后公开的问题。别人私有的提问不在其中，也不会出现在这个仓库的任何地方。'),
-        // 老师公开了新内容、推上去了，本地这份不会自动变 —— 要有拉取动作，
-        // 否则「学生能看到老师公开的问答」只是理论上的。
-        h('div', { className: 'kca' },
-          h('button', { className: 'k42', disabled: st.busy, onClick: onSync }, st.busy ? '拉取中…' : '从远端拉取更新'),
-          h('span', { className: 'k57' }, '只做 git pull --ff-only：快进合并，不会产生 merge commit，也不会动你自己的提问与作业（它们在 .gitignore 里）')),
-        s ? h('div', { className: 'kc7' },
-          h('div', { className: 'k64' }, s.ok ? (s.changed ? ('已更新 ' + s.before + ' → ' + s.after) : '已经是最新的') : ('拉取失败：' + s.error)),
-          s.hint ? h('div', { className: 'k57' }, s.hint) : null,
-          s.detail ? h('pre', { className: 'k63', style: { maxHeight: '160px', overflow: 'auto' } }, s.detail) : null) : null,
+        // 拉取入口**只留一个**（上面那条自动更新里的「立即检查更新」）。
+        // 原来这里还有一个「从远端拉取更新」按钮：两个按钮做同一件事（都是
+        // git pull --ff-only），区别只在失败细节 —— 学生看到两个按钮会以为
+        // 它们不一样，而实际点哪个都能更新。自动更新那条路线还多了安全约束
+        // （有未提交改动时不动工作区），所以留它。see 四之四十一。
         items.length ? items.map((it) => h('div', {
           key: it.path, className: 'kd9', onClick: () => onOpen(it.path),
         },
@@ -1059,16 +1069,35 @@ window.__ModuleLoader__.load({
       const onPick = (ls) => onOpenLesson(ls.no)
 
       const steps = isTeacher ? [
-        ['① 看板：问题池', '「问题池」里是全班学生的提问。每条都已经由模型凝练出标题、知识领域与涉及概念，按这两维排序就能看出共性。'],
-        ['② 答复与公开', '在条目里直接答复学生（答复立刻出现在他的「我的提问」里）。值得全班看的，勾「公开」并写一句问题总结。'],
-        ['③ 按课时汇总', '「课时问题」按你确认过的课时锚点把问题归到具体课时上，用于决定下一轮录课要补讲什么。'],
-        ['④ 沉淀', '把反复出现的共性问题标为「已沉淀」，它就进入下一版教案的修订清单。'],
+        ['① 看板：问题池', '「问题池」里是全班学生的提问。每条都已经由模型凝练出标题、知识领域与涉及概念，按这两维排序就能看出共性。', '', ''],
+        ['② 答复与公开', '在条目里直接答复学生（答复立刻出现在他的「我的提问」里）。值得全班看的，勾「公开」并写一句问题总结。', '', ''],
+        ['③ 按课时汇总', '「课时问题」按你确认过的课时锚点把问题归到具体课时上，用于决定下一轮录课要补讲什么。', '', ''],
+        ['④ 沉淀', '把反复出现的共性问题标为「已沉淀」，它就进入下一版教案的修订清单。', '', ''],
       ] : [
-        ['① 找课时', '左边「课时脉络」里点任意课时（或在这一页的鱼骨图上点）→ 打开该课时的**教案 + 我的提交**：教案是批改的对齐基准，看一眼就知道这次要求什么。'],
-        ['② 截图提问', '「课件」里框选一块（公式、图表、讲义截图都行）→ 提交提问。你的问题默认只有你能看到。'],
-        ['③ 多轮追问', '「我的提问」里是完整的多轮问答，可以继续追问；每一轮追问都会重新作答并计入你的额度。'],
-        ['④ 交作业', '课时页里可以打字、传文件、或从课件上框一块截成照片（手推公式就这么交）。每次提交都是一个**新版本**，旧版与旧版的批改都留着，改完再传即可。'],
+        ['① 找课时', '左边「课时脉络」里点任意课时（或在这一页的鱼骨图上点）→ 打开该课时的**教案 + 我的提交**：教案是批改的对齐基准，看一眼就知道这次要求什么。', '看课时脉络', 'lesson'],
+        ['② 截图提问', '「课件」里框选一块（公式、图表、讲义截图都行）→ 提交提问。你的问题默认只有你能看到。', '去课件', 'slides'],
+        ['③ 多轮追问', '「我的提问」里是完整的多轮问答，可以继续追问；每一轮追问都会重新作答并计入你的额度。', '我的提问', 'threads'],
+        ['④ 交作业', '课时页里可以打字、传文件、或从课件上框一块截成照片（手推公式就这么交）。每次提交都是一个**新版本**，旧版与旧版的批改都留着，改完再传即可。', '去课时页', 'lesson'],
       ]
+      /**
+       * 「下一步做什么」——学生打开面板时唯一该先看的一句话。
+       *
+       * 为什么要有：侧栏有八个视图，学生不知道从哪开始，最常见的三种状态
+       * （没提问过 / 有未批改的提交 / 都做过了）其实各只有**一个**下一步。
+       * 判据全部来自已有 state，不发新请求。
+       */
+      const mineCount = (st.mine || []).length
+      const ungraded = ((st.allSubmissions && st.allSubmissions.items) || []).filter((x) => !x.graded).length
+      // 第四种状态：老师还没发布任何课时（或这份 clone 是旧的）—— 此时「交作业/看批改」
+      // 都无从谈起，唯一能做的是看大纲与课件（课件本地有，教案与作业要等发布）。
+      // 不说这句的话，学生打开面板看到 0 份已发布，会以为面板坏了。
+      const nextStep = pub === 0
+        ? { text: '老师还没发布任何课时（或你 clone 到的还是旧版本）—— 先看大纲与课件；老师发布后，打开面板会自动更新。', to: 'slides', btn: '看课件' }
+        : (ungraded > 0
+          ? { text: '你有 ' + ungraded + ' 份提交还没批改 —— 打开课时页点「按教案批改」，对照教案看差在哪。', to: 'lesson', btn: '去课时页' }
+          : (mineCount === 0
+            ? { text: '还没提问过：去「课件」里框一块（公式、图表、讲义都行）→ 提交提问。问题默认只有你能看到。', to: 'slides', btn: '去课件' }
+            : { text: '有疑问随时在课件里圈出来问；作业在课时页交，每次提交都是新版本，旧版和批改都会留着。', to: 'lesson', btn: '去课时页' }))
 
       return h('div', { className: 'k46' },
         h('div', { className: 'k8d' },
@@ -1087,10 +1116,27 @@ window.__ModuleLoader__.load({
         h('div', { className: 'k64' }, '课程大纲（鱼骨图）'),
         h(OutlineFishbone, { tree: tree, selected: Number(st.hwLesson) || 0, onPick: onPick }),
 
+        // 「下一步做什么」：学生打开面板时先看这一句。判据来自已有 state，
+        // 不新增请求；三种状态各只有一个下一步（见上面 nextStep 的注释）。
+        !isTeacher
+          ? h('div', { className: 'kcb', style: { marginTop: '8px' } },
+            h('div', { className: 'kc8' },
+              bdg('下一步', 'var(--dsw-alias-brand-primary)'),
+              h('span', { className: 'k57' }, nextStep.text),
+              h('button', {
+                className: 'k42', style: { marginLeft: 'auto' },
+                onClick: () => set({ view: nextStep.to }),
+              }, nextStep.btn)))
+          : null,
+
         h('div', { className: 'k64' }, '这个面板怎么用'),
         h('div', { className: 'k8u' }, steps.map((s) => h('div', { key: s[0], className: 'k8v' },
           h('div', { className: 'k8w' }, s[0]),
-          h('ul', { className: 'k8x' }, h('li', null, s[1]))))),
+          h('ul', { className: 'k8x' }, h('li', null, s[1])),
+          s[2] ? h('button', {
+            className: 'k42', style: { marginTop: '4px' },
+            onClick: () => set({ view: s[3] }),
+          }, s[2]) : null))),
         h('div', { className: 'k57', style: { marginTop: '8px' } },
           isTeacher
             ? '学生端与教师端是两个可独立安装的插件，共享同一个课程工作区：学生写自己的提问与作业提交，教师读全部并策展公开。'
@@ -2165,14 +2211,9 @@ window.__ModuleLoader__.load({
         const cur = stRef.current
         return asPicks(cur.picked).some((p) => p.page === pageNo)
       }, [])
-      const onSync = React.useCallback(async () => {
-        set({ busy: true, error: '', syncResult: null })
-        try {
-          const r = await api('sync', {})
-          set({ busy: false, syncResult: r, notice: r.ok ? (r.changed ? '已拉取课程更新' : '已经是最新的') : ('拉取失败：' + r.error) })
-          if (r.ok) { await loadThreads() }
-        } catch (err) { set({ busy: false, error: '拉取失败：' + ((err && err.message) || String(err)) }) }
-      }, [loadThreads])
+      // 原来的「从远端拉取更新」（sync 动作）入口已经并进自动更新那条线
+      // （runUpdate → update.status/update.pull，多了安全约束、每 10 分钟一次）。
+      // 宿主上的 sync 动作仍然保留（命令行/脚本可用），界面不再有第二个按钮。见四之四十一。
       /**
        * 追问。**与首次提问走同一套证据结构**（dataUrls + evidence），
        * 宿主那边也是同一个 normalizeEvidence —— 不另造一套字段名，
@@ -2556,7 +2597,7 @@ window.__ModuleLoader__.load({
                 // 老宿主上不至于崩 —— 那种情况下这一页本来也是空的。
                 matPrefix: (st.info && st.info.prefixes && st.info.prefixes.mat) || '/cip-stu-mat',
               })) : null,
-            st.view === 'threads' ? h(PanelBoundary, { label: '我的提问' }, h('div', { className: 'k27' }, h(ThreadList, { st, set, onOpen: openThread, onShare: shareItem, onShareBatch: shareBatch }))) : null,            st.view === 'public' ? h(PanelBoundary, { label: '公开问答' }, h('div', { className: 'k27' }, h(PublicQA, { st, set, onOpen: openThread, onSync }))) : null,
+            st.view === 'threads' ? h(PanelBoundary, { label: '我的提问' }, h('div', { className: 'k27' }, h(ThreadList, { st, set, onOpen: openThread, onShare: shareItem, onShareBatch: shareBatch }))) : null,            st.view === 'public' ? h(PanelBoundary, { label: '公开问答' }, h('div', { className: 'k27' }, h(PublicQA, { st, set, onOpen: openThread, onUpdate: runUpdate }))) : null,
             st.view === 'thread' ? h(PanelBoundary, { label: '问答详情' }, h('div', { className: 'k27' }, h(ThreadView, { st, set, onFollowup }))) : null,
             st.view === 'lesson' ? h(PanelBoundary, { label: '课时作业' }, h('div', { className: 'k27' }, h(LessonPage, { st, set, onGrade: onGrade, onAssignPick: assignPick }))) : null,
             st.view === 'submit' ? h(PanelBoundary, { label: '提交历史' }, h('div', { className: 'k27' }, h(SubmissionHistory, { st, set, onGrade: onGrade, onOpenLesson: openLesson }))) : null,

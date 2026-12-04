@@ -820,7 +820,9 @@ console.log('\n=== 14. 教案补全（体检 → 生成 → 审批 → 采纳 �
     st.json && ('blocked=' + JSON.stringify(st.json.blocked)))
   check('  课件页码标出了「推断 / 已确认」',
     !!(st.json && (st.json.lessons || []).some((r) => r.slides && r.slides.approx === true)
-      || (st.json.lessons || []).every((r) => !r.slides)))
+      || (st.json.lessons || []).every((r) => !r.slides)
+      // 或者全部「已确认」（无推断课时；CV 课的锚点全部预填确认，approx 全为 false）
+      || ((st.json.lessons || []).length > 0 && (st.json.lessons || []).every((r) => r.slides && r.slides.approx === false))))
 
   const cat = await api('/cip-tea', 'plan.catalog', {})
   check('教师端有独立的模型选择（不和学生端共用一份）',
@@ -922,13 +924,30 @@ console.log('\n=== 14. 教案补全（体检 → 生成 → 审批 → 采纳 �
     const mod0 = ((treeBefore.json.tree || {}).modules || []).find((m) => (m.lessons || []).some((l) => Number(l.no) === Number(target)))
     const orphDir = nodePath.join(WS, mod0.dir, mod0.planDir)
     nodeFs.mkdirSync(orphDir, { recursive: true })
+    // 挑一个**不会被撞名**的课时来注入「手写但忘了登记」的教案：
+    //   · 原逻辑只找「plan 已有、但不是刚采纳那份」的课时（l1）—— 深度学习课的索引
+    //     里模块 2/3 的课时 plan 字段本来就填着，所以 l1 永远找得到；
+    //   · CV 课（换领域试跑）模块里只有刚采纳的课时 1 有 plan，其余 plan 全空 →
+    //     l1 落空 → 原 fallback 是课时 1 → 与刚采纳的教案撞名，
+    //     而 rebuildIndex 对同名冲突的**正确**行为是报 orphan 等老师删、不猜着改 plan
+    //     （这正是「重建索引不许静默覆盖」的守则，见 plan.js rebuildIndex）。
+    //   · 所以 fallback 改成「同模块第一个 plan 为空的课时」—— 两种课形状下
+    //     注入的文件都能被 rebuildIndex 认领，且绝不与刚采纳的那份冲突。
     const l1 = (mod0.lessons || []).find((l) => l.plan && l.plan !== acc.json.file)
-    const orphName = '课时' + (l1 ? l1.no : 1) + '_手写但忘了登记.md'
+    // ⚠️ fallback 必须**避开 target**（它刚被采纳，磁盘上已有同名教案）：
+    //    CV 课模块一里只有课时 1、2，target=1 被采纳后课时 2 才是「无 plan 的那一个」；
+    //    若 fallback 选 target 自己，孤儿文件「课时N_手写但忘了登记.md」与刚采纳的教案
+    //    撞名 —— rebuildIndex 对同名冲突的正确行为是报 orphan 等老师删，不猜着改 plan，
+    //    于是断言红，而产品是对的。
+    const orphanNo = l1 ? l1.no
+      : ((((mod0.lessons || []).find((l) => !l.plan && Number(l.no) !== Number(target)) || {})).no
+        || (((mod0.lessons || []).find((l) => !l.plan) || {}).no) || 1)
+    const orphName = '课时' + orphanNo + '_手写但忘了登记.md'
     nodeFs.writeFileSync(nodePath.join(orphDir, orphName),
-      '# 课时 ' + (l1 ? l1.no : 1) + '：手写但忘了登记\n\n## 目标\n\n1. x\n\n## 推导\n\n### 一、a\n\nb\n\n## 实操\n\n### 任务一：c\n\n- 产物：`c.py`\n\n## 验收标准\n\n1. d\n\n## 当堂交付物\n\n- `c.py`\n', 'utf8')
+      '# 课时 ' + orphanNo + '：手写但忘了登记\n\n## 目标\n\n1. x\n\n## 推导\n\n### 一、a\n\nb\n\n## 实操\n\n### 任务一：c\n\n- 产物：`c.py`\n\n## 验收标准\n\n1. d\n\n## 当堂交付物\n\n- `c.py`\n', 'utf8')
     const rb = await api('/cip-tea', 'index.rebuild', {})
     const idx2 = JSON.parse(nodeFs.readFileSync(idxAbs, 'utf8'))
-    const row2b = (idx2.modules || []).flatMap((m) => m.lessons || []).find((l) => Number(l.no) === Number(l1 ? l1.no : 1))
+    const row2b = (idx2.modules || []).flatMap((m) => m.lessons || []).find((l) => Number(l.no) === Number(orphanNo))
     check('重建索引能把漏登记的教案补进索引',
       !!(rb.json && (rb.json.changes || []).length > 0 && row2b && row2b.plan === orphName),
       rb.json && (rb.json.note + ' · ' + JSON.stringify((rb.json.changes || []).map((c) => c.lesson + ':' + c.to))))

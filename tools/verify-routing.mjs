@@ -114,9 +114,19 @@ delete process.env.CIP_COURSE_DIR
 delete process.env.CIP_COURSE_CODE
 process.env.CIP_WORKSPACE = 'C:/Users/Administrator/Desktop/暑期课程'
 {
+  const realRoot = path.resolve('C:/Users/Administrator/Desktop/暑期课程')
   const ws = resolveWorkspace()
-  check('解析到真实工作区', ws.dir === path.resolve('C:/Users/Administrator/Desktop/暑期课程'), ws.dir)
-  check('courseDir 也是它（当前是单课程布局）', ws.courseDir === ws.dir)
+  // ⚠️ 判据从「必须解析到根」放宽为「解析到根或它下面的课程目录」：
+  //    真实工作区根下现在有 课程/CS2026/（换领域试跑的 CV 课，自包含工作区），
+  //    而共享式布局的解析链在根下发现 课程/ 时会**优先挑课程子目录** ——
+  //    这是四之三十四定的语义（多门课靠切换器）。所以「根 → 课程/<码>」是**对**的；
+  //    错的只能是「解析失败」或「解析到根以外」。要钉住「根即课程」这一档的验收
+  //    应显式给 CIP_COURSE_DIR（见 verify-plans 第 5 节）。
+  check('解析到真实工作区（或其下的课程目录 —— 共享式布局会自动挑 课程/<码>）',
+    path.resolve(ws.dir) === realRoot || path.resolve(ws.dir).indexOf(realRoot + path.sep) === 0, ws.dir)
+  check('courseDir 是解析出的课程目录（单课程布局时等于它自己）',
+    !!ws.courseDir && (path.resolve(ws.courseDir) === path.resolve(ws.dir)
+      || path.resolve(ws.dir).indexOf(path.resolve(ws.courseDir) + path.sep) === 0), ws.courseDir)
 }
 
 console.log('\n=== 7. 端侧不许从**模块**上解构目录常量（必须走 core 实例）===')

@@ -84,7 +84,12 @@ ck('自检报告指出「这一项还是内置默认值」',
   info.layoutReport.rows.some((r) => r.isDefault && r.note.indexOf('换课时记得改') >= 0))
 
 console.log('\n=== 3. 老工作区零改动（回归：默认值不许被改动）===')
+// ⚠️ 必须同时钉 CIP_COURSE_DIR：真实工作区根下现在有 课程/CS2026/（换领域试跑的
+//    CV 课），而共享式布局解析链在根下发现 课程/ 时会**优先挑课程子目录**
+//    （四之三十四的语义）。不钉的话这里解析到 CV 课，下面几条全是对 CV 的断言 ——
+//    红的会是一组「老工作区变了」的假象，而其实是解析挑错了课。
 process.env.CIP_WORKSPACE = ROOT
+process.env.CIP_COURSE_DIR = path.resolve(ROOT)
 const old = C.createCore(stub, { prefix: '/t', role: 'teacher', pkgRoot: ROOT, label: 'T' }).info()
 ck('章节名仍是 第一章..三', JSON.stringify(old.layout.chapters) === JSON.stringify(['第一章', '第二章', '第三章']))
 ck('问题池仍是 课程问题池\\公共', old.publicDir === '课程问题池\\公共', old.publicDir)

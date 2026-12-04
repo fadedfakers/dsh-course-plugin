@@ -289,6 +289,12 @@ console.log('\n=== 5. 真实工作区回归（只读）===')
 {
   delete process.env.CIP_COURSE_CODE
   process.env.CIP_WORKSPACE = ROOT
+  // ⚠️ 必须同时把 CIP_COURSE_DIR 钉到 ROOT（根即课程）：
+  //    真实工作区根下现在有 课程/CS2026/（换领域试跑的 CV 课），共享式布局的
+  //    解析链会**优先挑课程子目录**（按课程码排序的第一个）—— 这是设计行为
+  //    （四之三十四：多门课靠切换器，根目录不再默认是课程）。
+  //    而这一段要回归的是「深度学习课在根目录即课程」的旧布局，所以显式指定它。
+  process.env.CIP_COURSE_DIR = ROOT
   const c2 = mod.createCore({ get: () => undefined, effect: () => () => {} }, { prefix: '/t', role: 'teacher', pkgRoot: ROOT, label: 'T' })
   const tree2 = await c2.getTree()
   check('真实工作区解析到 30 个课时', tree2 && tree2.modules.reduce((a, m) => a + m.lessons.length, 0) === 30)

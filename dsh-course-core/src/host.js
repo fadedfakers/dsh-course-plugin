@@ -1003,6 +1003,14 @@ export function createCore(ctx, opts) {
   const PUBLIC_ITEMS_REL = LAYOUT.questionsRel + '\\公共'
   const STUDENT_ITEMS_REL = LAYOUT.questionsRel + '\\学生'
   const SUBMIT_ROOT_REL = LAYOUT.submitRel
+  // ── 章节名单：与 INDEX_REL 同一套手法（局部遮蔽模块级的『第一章..三』）──────
+  //
+  // 为什么必须遮蔽：getSlides / 媒体路由 / info() 三处都按 CHAPTERS 校验章名。
+  // 模块级那份是深度学习课的三章；换领域的课（CV 有 8 章）不遮蔽的话，
+  // 第 4 章起 getSlides 会回落第二章（静默读错课）、媒体路由 400（图全挂），
+  // 而且一条错都不报 —— 就是 L1 换课最怕的那种「看起来正常、实际全坏」。
+  // 默认值不变（LAYOUT.chapters 缺省仍是 第一章..三），老工作区零改动。
+  const CHAPTERS = LAYOUT.chapters
   /**
    * 读文本。第二个参数是**编码**，默认 utf8。
    * 之所以要支持别的编码：批改时要把学生拍的照片读成 base64 发进模型消息，
@@ -3085,6 +3093,11 @@ export function createCore(ctx, opts) {
     invalidateCache,
     // 换课（同步；理由见 useCourse 的注释）
     useCourse,
+    // ⚠️ 章节名单也必须从**实例**上取（同 PUBLIC_ITEMS_REL 那条纪律的第三例）：
+    //    模块级 CHAPTERS 是默认三章；换领域的课（CV 8 章）配了 layout.chapters，
+    //    教师端 moduleSpans / suggestPlacement 若仍遍历模块级那份，
+    //    第 4 章起连课件都读不到（静默，一条错都不报）。
+    chapters: LAYOUT.chapters,
     // 条目
     listItems, readItem, writeItem, sectionsOf, itemRelFor, nextId, itemDirs,
     // 线程读写：各插件要按轮次判断「老师答过没有」，所以必须从这里暴露出去。

@@ -235,6 +235,25 @@ function collectPanel() {
   return out
 }
 
+/**
+ * 课件图要不要**随公开仓分发**。
+ *
+ * 默认发（`--no-media` 才不发）—— 理由：媒体源是「可选增强」，
+ * 而课程包里的那份是**离线兜底**。把默认值改成「不发」会让所有
+ * 还没配 `mediaBase` 的学生立刻看不到课件，那是个不可接受的默认。
+ *
+ * 什么时候该加 `--no-media`：媒体已经在别处托管好了（jsDelivr / 对象存储 / NAS），
+ * 而且**已经用 `tools/verify-media-source.mjs` 逐字节核对过远程那份完整**。
+ * 那时公开仓从 14.3 MB 掉到 ~0.7 MB，学生 clone 快得多，
+ * 而图片走 CDN 按需取（看过一次就落进 课程中心\.cache\media\，之后断网也能看）。
+ *
+ * ⚠️ 顺序不能反：**先核对、再摘**。反过来做的话，学生那边一打开课件页
+ *    全是「图片不可用」占位框，而老师本机一切正常（他本地有图）——
+ *    这种「只有学生看得见」的故障最难查。所以 verify-media-source.mjs
+ *    会在远程缺任何一张时报错退出，而这里只在它绿了之后才该被调用。
+ */
+const NO_MEDIA = process.argv.includes('--no-media')
+
 /** 课程数据：学生端面板要读的东西，必须放在工作区里。
  *
  *  布局是硬约束 —— 插件的 WORKSPACE 解析会检查「工作区里有没有 课程中心 目录」，
@@ -251,18 +270,124 @@ function collectCourseData(manifest) {
   const idx = path.join(WORKSPACE, '课程中心', '课程结构索引.json')
   if (fs.existsSync(idx)) out.push({ to: '课程中心/课程结构索引.json', src: idx, kind: '课程数据' })
 
+  /**
+   * 课程配置：**必须发**，否则学生端的课名与「课程形状」全是默认值。
+   *
+   * 端侧实测踩到的（换领域试跑 CV 课时发现的）：
+   *   学生 clone 的仓里没有 `课程配置.json`，而学生端插件的 `readCourseConfig()`
+   *   读不到它就回落到内置默认 —— 症状是两个，**都不报错**：
+   *     ① 顶栏课名变成占位名「深度学习课程」（CV 课的学生看到的是别的课名）；
+   *     ② `layout.chapters` 回落成「第一章..第三章」→ 学生端课件导航只有三章，
+   *        而 CV 课有 8 章：第 4 章以后 `getSlides` 会**静默回落成第二章**。
+   *   这不是配置写错，是**发布漏了一样**：课程配置是课程元数据（课名/课程码/
+   *   布局/受控词表），不含任何私密内容，应当随课程包一起发。
+   *
+   * 只发白名单里的已知字段会更安全，但那份配置就是给人看的（带 `_说明`），
+   * 直接发原文件、让学生端读到的与老师本机**一致**，比另生成一份更不容易漂移。
+   */
+  const cfg = path.join(WORKSPACE, '课程配置.json')
+  if (fs.existsSync(cfg)) out.push({ to: '课程配置.json', src: cfg, kind: '课程配置' })
+
+  // 面板样式表：**必须发布**，否则学生机器上的排版是坏的。
+  //
+  // 踩过的坑（端侧实测，学生机器上真实复现）：插件的样式表加载有**两级候选**
+  // （见 dsh-course-core/src/host.js 的 cssCandidates）：
+  //     ① 课程中心\_插件源码\panel.css   ← 工作区副本，优先
+  //     ② <插件包>\lib\panel.css         ← 插件内置那份
+  // 而 ① 以前**不在发布清单里**，学生 clone 下来没有它 → 直接退回 ②。
+  // 那份 lib/panel.css 是个陈旧的构建产物（11941 字节，而权威版是 48888 字节），
+  // 结果 69 个 class 没有任何样式定义：鱼骨图失去布局、课时脉络塌成竖排字符、
+  // 提问列表只剩纯文字。**看起来像布局代码写错了，其实是根本没有样式。**
+  //
+  // 为什么是发这一份而不是改 lib/panel.css：
+  //   两级候选本来就是为「本机覆盖」设计的，工作区那份是权威版；
+  //   发它等于顺着现有机制走，不用去动插件包里那份死副本。
+  const panelCss = path.join(WORKSPACE, '课程中心', '_插件源码', 'panel.css')
+  if (fs.existsSync(panelCss)) {
+    out.push({ to: '课程中心/_插件源码/panel.css', src: panelCss, kind: '面板样式' })
+  }
+
   const webpRoot = manifest.webpDir
     ? path.resolve(WORKSPACE, manifest.webpDir)
     : path.join(WORKSPACE, '.webp-out')
   const rawRoot = path.join(WORKSPACE, '课程中心', '预览数据')
-  for (const ch of ['第一章', '第二章', '第三章']) {
+  let skippedMedia = 0
+  /** 资料/ 里没被清单引用的文件（原件那类），发布时跳过并报出来 */
+  const skippedMat = []
+  // ── 章名单：从 课程配置.json 的 layout.chapters 读（换领域课不止三章）──────
+  // 深度学习课只有三章；CV 课有 8 章。写死 ['第一章','第二章','第三章']
+  // 会让 CV 发布时第 4 章起全部漏发，而且**不报错**（目录存在与否都不影响循环）。
+  // 读不到配置就用默认三章 —— 老课程（没配 layout）行为一个字不变。
+  let layoutChapters = ['第一章', '第二章', '第三章']
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(WORKSPACE, '课程配置.json'), 'utf8'))
+    const lc = cfg && cfg.layout && Array.isArray(cfg.layout.chapters) ? cfg.layout.chapters : []
+    if (lc.filter((x) => typeof x === 'string' && x.trim()).length) {
+      layoutChapters = lc.map((x) => String(x).trim()).filter(Boolean)
+    }
+  } catch (e) { /* 没有课程配置 / 读坏：就用默认三章 */ }
+  for (const ch of layoutChapters) {
     const j = path.join(rawRoot, ch + '.json')
     if (fs.existsSync(j)) out.push({ to: '课程中心/预览数据/' + ch + '.json', src: j, kind: '课程数据' })
     const dir = path.join(webpRoot, ch)
     if (!fs.existsSync(dir)) continue
+    // --no-media：课件图不随仓分发（它们已经在别处托管好了，见 NO_MEDIA 的注释）。
+    // 注意**只跳过图**：<章>.json 必须留着 —— 没有它，连「这一章有几页、
+    // 每张图放在哪」都不知道，面板连占位框都画不出来（那一页会是全白）。
+    if (NO_MEDIA) { skippedMedia += fs.readdirSync(dir).length; continue }
     for (const f of fs.readdirSync(dir)) {
       out.push({ to: '课程中心/预览数据/media/' + ch + '/' + f, src: path.join(dir, f), kind: '课件图片' })
     }
+  }
+  if (NO_MEDIA && skippedMedia) {
+    console.log('  （--no-media）课件图不随仓分发，跳过 ' + skippedMedia + ' 张 ——')
+    console.log('     前提：它们已经在别处托管好，且 课程配置.json 里的 mediaBase 指向那里。')
+    console.log('     摘之前请先跑 node tools/verify-media-source.mjs 逐字节核对远程那份完整。')
+  }
+  // ── 「资料」：清单 + 仓内那份文件 ──────────────────────────────────────
+  //
+  // 这是老师那句「资料放哪、学生从哪连」的落点：老师维护 资料.json（清单），
+  // 学生端面板的「资料」页按它渲染下载与在线预览。
+  // 这里发两样东西：
+  //   ① `资料.json` —— **清单本身**，没有它学生那边一个入口都没有
+  //   ② `资料/*`   —— 清单里"仓内相对路径"那些文件（我们这边是转好的 PDF）
+  // 清单里写了 `url` 的项（Releases / 对象存储）**不发文件**，只发那一行 ——
+  // 于是原 pptx 这种几十兆的二进制不必进 git（进了历史就永久背着它）。
+  const matManifest = path.join(WORKSPACE, '资料.json')
+  if (fs.existsSync(matManifest)) {
+    out.push({ to: '资料.json', src: matManifest, kind: '资料清单' })
+    const matDir = path.join(WORKSPACE, '资料')
+    if (fs.existsSync(matDir)) {
+      // 只发清单**引用到的**文件：目录里躺着的中间产物（.pptx 之类的原件）
+      // 一个都不该跟着学生 clone 下去 —— 浏览器打不开它们，只会让仓变胖。
+      let refs = []
+      try {
+        const m = JSON.parse(fs.readFileSync(matManifest, 'utf8'))
+        refs = (m.items || [])
+          .filter((it) => it && !it.url && it.file)
+          .map((it) => String(it.file).replace(/^资料\//, '').replace(/\\/g, '/'))
+          // slides 那一项也可能带一份 PDF 指针（清单里没单独列一项时）
+          .concat((m.items || []).filter((it) => it && it.slides && it.slides.pdf)
+            .map((it) => String(it.slides.pdf).replace(/^资料\//, '').replace(/\\/g, '/')))
+      } catch (e) { refs = [] }
+      const uniq = [...new Set(refs)]
+      const walkMat = (dir, rel) => {
+        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+          const r = rel ? rel + '/' + e.name : e.name
+          if (e.isDirectory()) { walkMat(path.join(dir, e.name), r); continue }
+          if (uniq.indexOf(r) < 0) { skippedMat.push(r); continue }
+          out.push({ to: '资料/' + r, src: path.join(dir, e.name), kind: '资料' })
+        }
+      }
+      walkMat(matDir, '')
+      if (skippedMat.length) {
+        console.log('  （资料/ 里有 ' + skippedMat.length + ' 个文件不在清单里，未发布：'
+          + skippedMat.slice(0, 4).join('、') + (skippedMat.length > 4 ? ' …' : '') + '）')
+        console.log('     原件（.pptx）本来就该留在这里、不进仓 —— 要发给学生请放 Releases 并在清单里写 url。')
+      }
+    }
+  } else {
+    console.log('  （还没有 资料.json —— 想给学生发课件原件/讲义，先跑 node tools/make-materials.mjs --convert）')
   }
   return out
 }
@@ -281,6 +406,29 @@ function collectTemplates() {
     }
   }
   walkT(base, '')
+  return out
+}
+
+/**
+ * 公开问答的**正文**：课程问题池/公共/ 下的 .md 与 .thread.json → public/课程问题池/公共/
+ *
+ * 为什么必须发（端侧实测踩到的）：`buildPublicQa` 会生成 `公开问答.json`，
+ * 面板的「公开问答」页照它渲染出若干条、每条都可点 —— 但**正文从来没被发布过**。
+ * 于是那整页是死链：索引说 3 条，点进去必然是「条目不存在」。
+ * 学生会以为「老师公开了但我的面板坏了」，而真相是仓库里就是没有那些文件。
+ *
+ * 所以规则很简单：**索引里出现的每一条，正文必须一起发出去**。
+ * 只读 `公共/`，绝不碰 `学生/` —— 那是原则问题（学生私有提问不进公开仓）。
+ */
+function collectPublicQa() {
+  const out = []
+  const dir = path.join(WORKSPACE, '课程问题池', '公共')
+  if (!fs.existsSync(dir)) return out
+  for (const f of fs.readdirSync(dir).sort()) {
+    // 只收问答正文与线程记录；别的文件（临时文件、笔记）不发
+    if (!/\.md$/i.test(f) && !/\.thread\.json$/i.test(f)) continue
+    out.push({ to: '课程问题池/公共/' + f, src: path.join(dir, f), kind: '公开问答' })
+  }
   return out
 }
 
@@ -360,6 +508,7 @@ function plan() {
   const writes = []
   for (const t of collectTemplates()) writes.push({ to: t.to, src: t.src, kind: '学生端文件' })
   for (const p of collectPanel()) writes.push(p)
+  for (const q of collectPublicQa()) writes.push(q)
   for (const c of collectCourseData(manifest)) writes.push(c)
   for (const p of plans) writes.push({ to: '教案/' + p.module + '/' + p.name, src: p.src, kind: '教案' })
   for (const c of code) writes.push({ to: '代码示例/' + c.module + '/' + c.name, src: c.src, kind: '代码示例' })
@@ -418,6 +567,32 @@ function doCheck() {
 
 function doPublish() {
   const { writes, manifest } = plan()
+  /**
+   * ⚠️ `--no-media` 之前的三道自检。
+   *
+   * 这一档是**唯一会让学生看到坏界面**的发布方式：摘掉图之后，
+   * 老师本机一切正常（他本地有图），只有学生那边全是「图片不可用」。
+   * 所以这里宁可啰嗦：
+   *   ① 摘之前，public/ 里那些图**先数一遍**（下面 publish 完会用到）
+   *   ② 必须配了 mediaBase，否则摘了就没人能补上
+   *   ③ 提示先跑 verify-media-source.mjs（真正的逐字节核对在那边）
+   */
+  if (NO_MEDIA) {
+    const cfgPath = path.join(WORKSPACE, '课程配置.json')
+    let mediaBase = ''
+    try { mediaBase = String(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mediaBase || '').trim() } catch (e) { /* 没配置 */ }
+    const before = walk(path.join(PUBLIC_DIR, '课程中心', '预览数据', 'media')).length
+    console.log('\n== --no-media：课件图不随仓分发 ==')
+    console.log('  这次 publish 会从 public/ 里**删掉** ' + before + ' 张课件图（原来已经发布过的那份）')
+    if (!mediaBase) {
+      console.error('  ✗ 但没有配 mediaBase（课程配置.json）—— 摘掉之后学生没有地方能取到图。')
+      console.error('    先在 课程配置.json 里写一行 mediaBase，再重跑。已中止，public/ 没有被改动。')
+      process.exit(2)
+    }
+    console.log('  媒体源 mediaBase = ' + mediaBase)
+    console.log('  ⚠️ 请先确认远程那份是完整的：node tools/verify-media-source.mjs')
+    console.log('     （它逐字节比对本地与远程。远程缺任何一张，学生就会看到「图片不可用」。）')
+  }
   let n = 0
   for (const w of writes) {
     const dest = path.join(PUBLIC_DIR, w.to)

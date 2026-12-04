@@ -270,6 +270,24 @@ function collectCourseData(manifest) {
   const idx = path.join(WORKSPACE, '课程中心', '课程结构索引.json')
   if (fs.existsSync(idx)) out.push({ to: '课程中心/课程结构索引.json', src: idx, kind: '课程数据' })
 
+  /**
+   * 课程配置：**必须发**，否则学生端的课名与「课程形状」全是默认值。
+   *
+   * 端侧实测踩到的（换领域试跑 CV 课时发现的）：
+   *   学生 clone 的仓里没有 `课程配置.json`，而学生端插件的 `readCourseConfig()`
+   *   读不到它就回落到内置默认 —— 症状是两个，**都不报错**：
+   *     ① 顶栏课名变成占位名「深度学习课程」（CV 课的学生看到的是别的课名）；
+   *     ② `layout.chapters` 回落成「第一章..第三章」→ 学生端课件导航只有三章，
+   *        而 CV 课有 8 章：第 4 章以后 `getSlides` 会**静默回落成第二章**。
+   *   这不是配置写错，是**发布漏了一样**：课程配置是课程元数据（课名/课程码/
+   *   布局/受控词表），不含任何私密内容，应当随课程包一起发。
+   *
+   * 只发白名单里的已知字段会更安全，但那份配置就是给人看的（带 `_说明`），
+   * 直接发原文件、让学生端读到的与老师本机**一致**，比另生成一份更不容易漂移。
+   */
+  const cfg = path.join(WORKSPACE, '课程配置.json')
+  if (fs.existsSync(cfg)) out.push({ to: '课程配置.json', src: cfg, kind: '课程配置' })
+
   // 面板样式表：**必须发布**，否则学生机器上的排版是坏的。
   //
   // 踩过的坑（端侧实测，学生机器上真实复现）：插件的样式表加载有**两级候选**
@@ -296,7 +314,19 @@ function collectCourseData(manifest) {
   let skippedMedia = 0
   /** 资料/ 里没被清单引用的文件（原件那类），发布时跳过并报出来 */
   const skippedMat = []
-  for (const ch of ['第一章', '第二章', '第三章']) {
+  // ── 章名单：从 课程配置.json 的 layout.chapters 读（换领域课不止三章）──────
+  // 深度学习课只有三章；CV 课有 8 章。写死 ['第一章','第二章','第三章']
+  // 会让 CV 发布时第 4 章起全部漏发，而且**不报错**（目录存在与否都不影响循环）。
+  // 读不到配置就用默认三章 —— 老课程（没配 layout）行为一个字不变。
+  let layoutChapters = ['第一章', '第二章', '第三章']
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(WORKSPACE, '课程配置.json'), 'utf8'))
+    const lc = cfg && cfg.layout && Array.isArray(cfg.layout.chapters) ? cfg.layout.chapters : []
+    if (lc.filter((x) => typeof x === 'string' && x.trim()).length) {
+      layoutChapters = lc.map((x) => String(x).trim()).filter(Boolean)
+    }
+  } catch (e) { /* 没有课程配置 / 读坏：就用默认三章 */ }
+  for (const ch of layoutChapters) {
     const j = path.join(rawRoot, ch + '.json')
     if (fs.existsSync(j)) out.push({ to: '课程中心/预览数据/' + ch + '.json', src: j, kind: '课程数据' })
     const dir = path.join(webpRoot, ch)

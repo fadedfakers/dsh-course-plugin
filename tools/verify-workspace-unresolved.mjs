@@ -81,22 +81,69 @@ check('⑥ 带上 defaultWorkspace 供提示文案使用', wsA.defaultWorkspace 
 // 关键：确实不存在
 check('⑦ 该目录确实不存在（否则这个用例没意义）', !fs.existsSync(wsA.dir), wsA.dir)
 
-// ── 场景 B/C：回归。★这两段依赖「本机有一个真实课程工作区」★ ──────────────
+// ── 场景 B/C：真机回归。判据**跟着 DEFAULT_WORKSPACE 走** ────────────────
 //
-// 发布出去的副本跑在别人机器上，那里不一定有工作区，所以**必须能优雅跳过** ——
-// 否则外人 clone 下来一跑就是红的，还以为是插件坏了。
-// 判据：拿兜底值问一下它存不存在；不存在就跳过，不算失败。
-console.log('\n=== B/C. 回归（需要本机存在一个真实课程工作区）===')
-if (!fs.existsSync(DEFAULT_WORKSPACE)) {
-  console.log('  （跳过：本机没有 ' + DEFAULT_WORKSPACE + '，这两段只对开发机有意义）')
-} else {
-  console.log('\n--- B. 真实工作区仍能解析（用真实兜底值）---')
-  delete process.env.CIP_WORKSPACE_FILE
+// 这个文件原来的 B 段是「本机有个真实工作区就用内置兜底值解析到它」。
+// 而内置兜底现在**故意留空**了（它原来是教师机绝对路径，是「换台机器必然落空」
+// 的根源，也是「上面那条分支永远走不到」的根源）—— 于是 B 段要换个判据：
+//
+//   · 兜底为空时（现在的常态）：**没配过的机器必须如实失败**。
+//     这条比原来那条更重要：它证明「教师机路径」不再被任何地方当成默认。
+//   · 兜底非空时（老发布副本）：保留原来的解析回归，别把老版本测红。
+console.log('\n=== B/C. 回归 ===')
+if (!DEFAULT_WORKSPACE) {
+  console.log('--- B. 兜底为空（现在就是这一档）：没配过就必须如实失败 ---')
+  delete process.env.CIP_WORKSPACE
+  delete process.env.CIP_COURSE_DIR
+  delete process.env.CIP_COURSE_CODE
+  process.env.CIP_WORKSPACE_FILE = path.join(os.tmpdir(), 'cip-不存在的工作区文件-2.txt')
+  fs.rmSync(process.env.CIP_WORKSPACE_FILE, { force: true })
   const wsB = resolveWorkspace()
   console.log('  dir   =', wsB.dir)
   console.log('  how   =', wsB.how)
+  check('① 这台机器上（开发机）不传任何参数也解析不到 —— 证明没有内置兜底',
+    wsB.resolved === false, String(wsB.resolved))
+  check('② 拿不到答案时不给一个「看起来像」的目录',
+    !fs.existsSync(path.join(wsB.dir, '课程中心')), wsB.dir)
+  check('③ tried 为空时 dir 落在配置文件那条路径上（不是进程工作目录）',
+    path.resolve(wsB.workspaceFile || '') === path.resolve(wsB.dir), wsB.dir)
+  // ⚠️ 这里**不能**断言它等于默认的 `~/.dsh/cip-workspace.txt`：
+  //    上面为了模拟「配置文件不存在」把 CIP_WORKSPACE_FILE 指到了临时目录，
+  //    而 workspaceFile 如实返回的正是那个被指过去的路径。
+  //    要断言的是「它是**解析链真的会去读的那个文件**」——
+  //    向导把路径写到这里，下一次解析就必须能读到它。指错了写进去也没用。
+  check('④ workspaceFile 就是解析链读的那个文件（向导写它才有效）',
+    path.resolve(wsB.workspaceFile || '') === path.resolve(process.env.CIP_WORKSPACE_FILE),
+    wsB.workspaceFile)
+
+  console.log('\n--- C. 配了就能解析（CIP_WORKSPACE 指对目录）---')
+  // ⚠️ 判据放宽到「该目录**或它下面的课程子目录**」，理由是设计行为而不是妥协：
+  //    真实工作区根下现在有 课程/CS2026/（换领域试跑的 CV 课），而共享式布局的
+  //    解析链在根下发现「课程/」目录时会**优先挑课程子目录**（按课程码排序的第一个）
+  //    —— 这是四之三十四定的语义（多门课靠切换器，根目录不再默认是课程）。
+  //    所以「CIP_WORKSPACE 指根」解析到 根/课程/<码> 是**对**的；
+  //    错的只能是「解析到根以外的地方」或「解析失败」。
+  //    要钉住「根即课程」这一档的验收，应显式给 CIP_COURSE_DIR（见 verify-plans）。
+  const realWs = path.resolve(HERE, '..', '..')
+  if (fs.existsSync(path.join(realWs, '课程中心', '课程结构索引.json'))) {
+    process.env.CIP_WORKSPACE = realWs
+    const wsC = resolveWorkspace()
+    check('resolved === true', wsC.resolved === true, wsC.how)
+    const picked = path.resolve(wsC.dir)
+    check('解析到该目录（或其下的课程子目录 —— 共享式布局会自动挑 课程/<码>）',
+      picked === realWs || picked.indexOf(realWs + path.sep) === 0, wsC.dir)
+    check('how 里提到 CIP_WORKSPACE', String(wsC.how).includes('CIP_WORKSPACE'), wsC.how)
+    delete process.env.CIP_WORKSPACE
+  } else {
+    console.log('  （跳过：' + realWs + ' 下没有课程结构索引，这不是一个真实工作区）')
+  }
+} else {
+  console.log('--- B. 老发布副本：兜底值存在时仍要能解析到它 ---')
+  delete process.env.CIP_WORKSPACE_FILE
+  delete process.env.CIP_WORKSPACE
+  const wsB = resolveWorkspace()
   check('resolved === true', wsB.resolved === true, String(wsB.resolved))
-  check('解析到真实工作区', wsB.dir === path.resolve(DEFAULT_WORKSPACE), wsB.dir)
+  check('解析到兜底目录', wsB.dir === path.resolve(DEFAULT_WORKSPACE), wsB.dir)
   check('tried 有内容', wsB.tried.length > 0, wsB.tried.join(' | '))
   check('里面有 课程中心', fs.existsSync(path.join(wsB.dir, '课程中心')))
 
